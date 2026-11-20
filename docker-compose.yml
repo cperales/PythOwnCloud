@@ -24,5 +24,5 @@ services:
       options:
         max-size: "10m"   # rotate at 10 MB
         max-file: "3"     # keep 3 files (~30 MB max) to protect the SD card
-    mem_limit: 921m
-    memswap_limit: 921m
+    mem_limit: 600m       # caps app + ffmpeg thumbnails: OOM kills ffmpeg inside the container, never hangs the Pi
+    memswap_limit: 600m   # = mem_limit: no swap, so no thrashing on the USB swapfile

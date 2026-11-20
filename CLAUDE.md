@@ -82,4 +82,4 @@ Tests use FastAPI's `TestClient` with session-scoped fixtures that override `con
 
 ## Deployment
 
-Docker image based on `python:3.14-slim` with ffmpeg and tini. Runs as non-root user `poc`. Memory target: ~30-50MB RAM, 128MB container limit. CI runs pytest and a Docker healthcheck build on every push.
+Docker image based on `python:3.14-slim` with ffmpeg and tini. Runs as non-root user `poc`. Memory target: ~30-50MB RAM, 600MB container limit (`mem_limit` in `docker-compose.yml`). CI runs pytest and a Docker healthcheck build on every push.
