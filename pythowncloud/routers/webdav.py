@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
-from pythowncloud.helpers import get_storage, safe_path
+from pythowncloud.helpers import declared_content_length, get_storage, safe_path
 from pythowncloud.cache import invalidate_listing_cache
 from pythowncloud.uploads import new_temp_path
 from pythowncloud.webdav_xml import build_propfind_response
@@ -226,36 +226,39 @@ async def upload_file(
     size = 0
     h = hashlib.sha256()
     m = hashlib.md5()
+    try:
+        declared = declared_content_length(request.headers)
+    except ValueError:
+        return Response(content="Invalid Content-Length header", status_code=400)
     # Stream to a temp file: an interrupted upload must never touch an existing file
     temp_file = new_temp_path()
     try:
-        with open(temp_file, "wb") as f:
-            async for chunk in request.stream():
-                f.write(chunk)
-                h.update(chunk)
-                m.update(chunk)
-                size += len(chunk)
-    except ClientDisconnect:
-        logger.warning("Client disconnected during WebDAV upload of %s", file_path)
-        temp_file.unlink(missing_ok=True)
-        return Response(status_code=400)
+        try:
+            with open(temp_file, "wb") as f:
+                async for chunk in request.stream():
+                    f.write(chunk)
+                    h.update(chunk)
+                    m.update(chunk)
+                    size += len(chunk)
+        except ClientDisconnect:
+            logger.warning("Client disconnected during WebDAV upload of %s", file_path)
+            return Response(status_code=400)
 
-    # Verify Content-Length matches received size
-    cl = request.headers.get("content-length")
-    if cl is not None:
-        declared = int(cl)
-        if size != declared:
+        # Verify Content-Length matches received size
+        if declared is not None and size != declared:
             logger.warning(
                 "WebDAV PUT Content-Length mismatch for %s: declared=%d, received=%d",
                 file_path, declared, size,
             )
-            temp_file.unlink(missing_ok=True)
             return Response(
                 content=f"Expected {declared} bytes but received {size} bytes",
                 status_code=400,
             )
 
-    os.replace(temp_file, target)
+        os.replace(temp_file, target)
+    finally:
+        # No-op after a successful os.replace; removes the partial file on any failure
+        temp_file.unlink(missing_ok=True)
 
     # Update database
     if db.get_pool() is not None:

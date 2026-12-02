@@ -423,6 +423,18 @@ class TestWebDAVInterruptedUpload:
         assert client.get("/dav/interrupted.txt", headers=basic_auth_headers).content == b"original"
         assert not list(config.settings.tus_upload_path.glob("tmp-*"))
 
+    def test_write_error_leaves_no_temp_file(self, client, basic_auth_headers, monkeypatch):
+        async def stream(self):
+            yield b"partial"
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(Request, "stream", stream)
+        with pytest.raises(OSError):
+            client.put("/dav/disk-full.bin", content=b"body", headers=basic_auth_headers)
+        monkeypatch.undo()
+
+        assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
 
 class TestWebDAVUploadVerification:
     """Verify that WebDAV uploads check Content-Length (Issue #25)."""
@@ -438,6 +450,7 @@ class TestWebDAVUploadVerification:
         assert resp.status_code == 400
         assert "Expected" in resp.text
         assert not (Path(config.settings.storage_path) / "verify" / "short.txt").exists()
+        assert not list(config.settings.tus_upload_path.glob("tmp-*"))
 
     def test_put_matches_content_length_succeeds(self, client, basic_auth_headers):
         """WebDAV PUT with matching Content-Length → 201."""
