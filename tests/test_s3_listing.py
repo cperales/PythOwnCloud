@@ -147,3 +147,34 @@ class TestDeleteClearsStaleRow:
 
         assert resp.status_code == 204
         assert key not in _keys(_list(client, prefix="ghost/"))
+
+
+class TestWebDAVSeesS3Folders:
+    """Folders created only by S3 uploads have no is_dir row but must still be listed."""
+
+    @pytest.fixture
+    def dav_headers(self, monkeypatch):
+        import base64
+        from pythowncloud.passwords import hash_password
+
+        monkeypatch.setattr(settings, "login_password_hash", hash_password("pw"))
+        creds = base64.b64encode(b"admin:pw").decode()
+        return {"Authorization": f"Basic {creds}", "Depth": "1"}
+
+    def _hrefs(self, client, path, headers):
+        resp = client.request("PROPFIND", path, headers=headers)
+        assert resp.status_code == 207
+        return re.findall(r"<D:href>([^<]*)</D:href>", resp.text)
+
+    def test_root_lists_s3_only_folders(self, client, dav_headers):
+        hrefs = self._hrefs(client, "/dav/", dav_headers)
+        for folder in ("photos", "photos_old", "photosXold"):
+            assert any(h.rstrip("/").endswith(f"/{folder}") for h in hrefs), (folder, hrefs)
+        assert any(h.endswith("/top.txt") for h in hrefs)
+
+    def test_subfolder_lists_nested_s3_only_folders(self, client, dav_headers):
+        hrefs = [h.rstrip("/") for h in self._hrefs(client, "/dav/photos/", dav_headers)]
+        assert "/dav/photos/2024" in hrefs
+        assert "/dav/photos/2025" in hrefs
+        assert "/dav/photos/a.jpg" in hrefs
+        assert not any(h.endswith("/deep") for h in hrefs)

@@ -195,8 +195,44 @@ async def list_directory(parent_path: str) -> list[dict[str, Any]]:
         """
         cursor = await _conn.execute(query, (base, base, base))
 
-    rows = await cursor.fetchall()
-    return [dict(r) for r in rows]
+    rows = [dict(r) for r in await cursor.fetchall()]
+
+    # Files uploaded through S3 (PutObject, multipart, CopyObject) get no is_dir row
+    # for their parent folders, so add the folders implied by file paths.
+    base = parent_path.strip("/")
+    base = f"{base}/" if base else ""
+    query = """
+        SELECT substr(path, 1, length(?) + instr(substr(path, length(?) + 1), '/') - 1) AS dir,
+               MAX(modified_at) AS modified_at
+        FROM files
+        WHERE substr(path, 1, length(?)) = ?
+          AND instr(substr(path, length(?) + 1), '/') > 0
+        GROUP BY dir
+    """
+    cursor = await _conn.execute(query, (base, base, base, base, base))
+    known = {r["path"] for r in rows}
+    implied = [
+        {
+            "id": None,
+            "path": dir_path,
+            "filename": dir_path[len(base):],
+            "extension": None,
+            "size": 0,
+            "checksum": "",
+            "is_dir": 1,
+            "author": "admin",
+            "created_at": modified_at,
+            "modified_at": modified_at,
+            "scanned_at": modified_at,
+            "md5": "",
+        }
+        for dir_path, modified_at in await cursor.fetchall()
+        if dir_path not in known
+    ]
+    if implied:
+        rows.extend(implied)
+        rows.sort(key=lambda r: (not r["is_dir"], r["filename"]))
+    return rows
 
 
 async def list_child_prefixes(prefix: str) -> list[str]:
