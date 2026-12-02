@@ -65,12 +65,14 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 - `uploads.py` — cleanup for abandoned TUS and S3 multipart uploads
 - `cache.py` — TTLCache (30s) for directory listings, invalidated on mutations
 - `helpers.py` — path safety (prevents directory traversal), checksums, breadcrumbs
+- `responses.py` — `DisconnectAwareFileResponse`, a `FileResponse` that stops reading the file when the client disconnects
 
 **XML builders**: `s3_xml.py` (S3 responses) and `webdav_xml.py` (PROPFIND responses) use ElementTree.
 
 ## Key Patterns
 
 - **Streaming uploads**: All upload handlers (REST, WebDAV, S3) stream to temp files then atomic-rename to final path. S3 multipart concatenates parts with incremental SHA256 hashing.
+- **File downloads**: Serve files with `responses.DisconnectAwareFileResponse`, never a bare `FileResponse`. With the pinned Starlette and uvicorn, a plain `FileResponse` keeps reading the whole file after the client hangs up (issue #27).
 - **Path safety**: `helpers.safe_path()` resolves user paths and blocks directory traversal. Always use it for user-supplied paths.
 - **Burst-aware thumbnails**: `thumbnails.record_upload()` must be called after uploads. `thumbnails.should_defer_thumbnail()` gates whether to generate thumbnails inline.
 - **Single worker**: The app runs with `--workers 1` (SQLite limitation). Concurrency comes from async/await.
@@ -78,7 +80,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 ## Testing
 
-Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`.
+Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`, `test_download_disconnect.py` (downloads stop when the client hangs up, including one test against a real uvicorn).
 
 ## Deployment
 

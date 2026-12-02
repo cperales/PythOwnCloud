@@ -3,12 +3,13 @@ import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 from pythowncloud.auth import verify_session, verify_api_key_or_session
 from pythowncloud.helpers import get_storage, safe_path, _build_breadcrumbs, _parent_url
 from pythowncloud.cache import _listing_cache
+from pythowncloud.responses import DisconnectAwareFileResponse
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 
@@ -25,7 +26,7 @@ FAVICON = Path(__file__).parent.parent / "static" / "favicon-32.png"
 @router.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     """Browsers request /favicon.ico by default, even without a <link rel="icon">."""
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=str(FAVICON),
         media_type="image/png",
         headers={"Cache-Control": "public, max-age=86400"},
@@ -52,7 +53,7 @@ async def get_thumbnail(
     if thumb is None or not thumb.exists():
         raise HTTPException(status_code=404, detail="Thumbnail unavailable")
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=str(thumb),
         media_type="image/webp",
         headers={"Cache-Control": "public, max-age=86400"},

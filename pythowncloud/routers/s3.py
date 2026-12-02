@@ -23,13 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.cache import invalidate_listing_cache
 from pythowncloud.config import settings
 from pythowncloud.helpers import declared_content_length, get_storage, safe_path
+from pythowncloud.responses import DisconnectAwareFileResponse
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.s3_auth import verify_s3_auth
@@ -503,7 +504,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                 media_type="application/xml",
                 status_code=400,
             )
-        return FileResponse(target)
+        return DisconnectAwareFileResponse(target)
     except HTTPException as e:
         return Response(
             content=build_error("AccessDenied", str(e.detail), key=key),
