@@ -24,6 +24,21 @@ def safe_path(user_path: str) -> Path:
     return full
 
 
+def declared_content_length(headers) -> int | None:
+    """Return the request's Content-Length as an int, or None when the header is absent.
+
+    Raises ValueError when the header is present but is not a non-negative integer
+    (e.g. a comma-joined "10, 10" passed through by a proxy).
+    """
+    cl = headers.get("content-length")
+    if cl is None:
+        return None
+    cl = cl.strip()
+    if not cl.isdigit():
+        raise ValueError(f"Invalid Content-Length: {cl!r}")
+    return int(cl)
+
+
 def file_checksum(filepath: Path, algo: str = "sha256") -> str:
     h = hashlib.new(algo)
     with open(filepath, "rb") as f:

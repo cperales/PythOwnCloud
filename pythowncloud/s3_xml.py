@@ -108,6 +108,27 @@ def build_error(code: str, message: str, key: Optional[str] = None, request_id: 
     return ET.tostring(root, encoding="unicode")
 
 
+def build_error_with_details(
+    code: str,
+    message: str,
+    key: Optional[str] = None,
+    request_id: str = "req-001",
+    extra: Optional[dict] = None,
+) -> str:
+    """Build S3 error XML response with optional extra elements (e.g., PartNumber, ActualSize)."""
+    root = ET.Element("Error")
+    ET.SubElement(root, "Code").text = code
+    ET.SubElement(root, "Message").text = message
+    if key:
+        ET.SubElement(root, "Key").text = key
+    ET.SubElement(root, "RequestId").text = request_id
+    if extra:
+        for tag, value in extra.items():
+            ET.SubElement(root, tag).text = str(value)
+
+    return ET.tostring(root, encoding="unicode")
+
+
 def build_initiate_multipart(bucket: str, key: str, upload_id: str) -> str:
     """Build InitiateMultipartUpload XML response."""
     root = ET.Element("InitiateMultipartUploadResult")

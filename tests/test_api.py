@@ -307,6 +307,35 @@ class TestInterruptedUpload:
         assert client.get("/files/interrupted.txt", headers=auth).content == b"original"
         assert not list(config.settings.tus_upload_path.glob("tmp-*"))
 
+    def test_too_large_upload_leaves_no_temp_file(self, client, auth, monkeypatch):
+        monkeypatch.setattr(config.settings, "max_upload_bytes", 4)
+        r = client.put("/files/too-large.bin", headers=auth, content=b"more than four bytes")
+        monkeypatch.undo()
+
+        assert r.status_code == 413
+        assert not (Path(config.settings.storage_path) / "too-large.bin").exists()
+        assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
+    def test_write_error_leaves_no_temp_file(self, client, auth, monkeypatch):
+        async def stream(self):
+            yield b"partial"
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(Request, "stream", stream)
+        with pytest.raises(OSError):
+            client.put("/files/disk-full.bin", headers=auth, content=b"body")
+        monkeypatch.undo()
+
+        assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
+    def test_content_length_mismatch_is_400(self, client, auth):
+        r = client.put(
+            "/files/short.bin", headers={**auth, "Content-Length": "100"}, content=b"short"
+        )
+        assert r.status_code == 400
+        assert not (Path(config.settings.storage_path) / "short.bin").exists()
+        assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
     def test_upload_replaces_existing_file(self, client, auth):
         client.put("/files/replaced.txt", headers=auth, content=b"old")
         client.put("/files/replaced.txt", headers=auth, content=b"new body")

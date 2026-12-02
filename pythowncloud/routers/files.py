@@ -14,7 +14,7 @@ from starlette.requests import ClientDisconnect
 from pythowncloud.config import settings
 from pythowncloud.auth import verify_api_key_or_session
 from pythowncloud.models import DirectoryListing, FileInfo, MoveRequest, UploadResponse
-from pythowncloud.helpers import get_storage, safe_path, file_info
+from pythowncloud.helpers import declared_content_length, get_storage, safe_path, file_info
 from pythowncloud.cache import _listing_cache, invalidate_listing_cache
 from pythowncloud.uploads import new_temp_path
 import pythowncloud.db as db
@@ -92,22 +92,40 @@ async def upload_file(
     size = 0
     h = hashlib.sha256()
     m = hashlib.md5()
+    try:
+        declared = declared_content_length(request.headers)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length header")
     # Stream to a temp file: an interrupted upload must never touch an existing file
     temp_file = new_temp_path()
     try:
-        with open(temp_file, "wb") as f:
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > settings.max_upload_bytes:
-                    raise HTTPException(status_code=413, detail="File exceeds maximum upload size")
-                f.write(chunk)
-                h.update(chunk)
-                m.update(chunk)
+        try:
+            with open(temp_file, "wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > settings.max_upload_bytes:
+                        raise HTTPException(status_code=413, detail="File exceeds maximum upload size")
+                    f.write(chunk)
+                    h.update(chunk)
+                    m.update(chunk)
+        except ClientDisconnect:
+            logger.warning("Client disconnected during upload of %s", file_path)
+            raise HTTPException(status_code=400, detail="Client disconnected during upload")
+
+        # Verify Content-Length matches received size
+        if declared is not None and size != declared:
+            logger.warning(
+                "REST PUT Content-Length mismatch for %s: declared=%d, received=%d",
+                file_path, declared, size,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Expected {declared} bytes but received {size} bytes",
+            )
+
         os.replace(temp_file, target)
-    except ClientDisconnect:
-        logger.warning("Client disconnected during upload of %s", file_path)
-        raise HTTPException(status_code=400, detail="Client disconnected during upload")
     finally:
+        # No-op after a successful os.replace; removes the partial file on any failure
         temp_file.unlink(missing_ok=True)
     if db.get_pool() is not None:
         try:

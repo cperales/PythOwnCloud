@@ -4,6 +4,7 @@ UploadPart, CompleteMultipartUpload) and the concurrent-upload cap.
 """
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import os
@@ -228,7 +229,7 @@ class TestMultipartUpload:
         )
 
         assert resp.status_code == 400
-        assert "InvalidPartOrder" in resp.text
+        assert "<Code>InvalidPart</Code>" in resp.text
         assert not (storage / key).exists()
         assert not (storage / "mp" / "missing.bin.tmp").exists()
 
@@ -308,3 +309,215 @@ class TestUploadCap:
 
         asyncio.run(scenario())
         assert peak == 2
+
+
+# ─── Upload verification ───────────────────────────────────────────────────────
+
+def _sign_with_sha256(method: str, path: str, payload_sha256: str, params=()):
+    """Sign an S3 request with a real payload digest (as boto3/aws-cli do over HTTP)."""
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = amz_date[:8]
+    region, service = "us-east-1", "s3"
+    scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+    query = "&".join(
+        f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(params)
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = (
+        f"{method}\n{path}\n{query}\n"
+        f"host:testserver\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{amz_date}\n\n"
+        f"{signed_headers}\n{payload_sha256}"
+    )
+    string_to_sign = (
+        f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+
+    key = f"AWS4{S3_SECRET_KEY}".encode()
+    for part in (date_stamp, region, service, "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    headers = {
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={S3_ACCESS_KEY}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_sha256,
+    }
+    return (f"{path}?{query}" if query else path), headers
+
+
+def _put_signed(client, path, body, params=(), declared_body=None):
+    """PUT with x-amz-content-sha256 = SHA-256 of declared_body (defaults to body)."""
+    digest = hashlib.sha256(body if declared_body is None else declared_body).hexdigest()
+    url, headers = _sign_with_sha256("PUT", path, digest, params)
+    return client.put(url, content=body, headers=headers)
+
+
+class TestUploadVerification:
+    """Verify that uploads are checked against declared metadata (Issue #25)."""
+
+    def test_put_shorter_than_content_length_returns_400(self, client, storage):
+        """PUT where body is shorter than Content-Length → 400 IncompleteBody."""
+        body = b"short"
+        url, headers = _sign("PUT", "/storage/verify/short.bin")
+        headers["Content-Length"] = str(len(body) + 100)  # declare more than actual
+
+        resp = client.put(url, content=body, headers=headers)
+        assert resp.status_code == 400
+        assert "<Code>IncompleteBody</Code>" in resp.text
+        assert not (storage / "verify" / "short.bin").exists()
+        assert not list((storage / ".uploads").glob("tmp-*"))
+
+    def test_put_wrong_md5_returns_400(self, client, storage):
+        """PUT with wrong Content-MD5 → 400 BadDigest."""
+        body = b"payload"
+        url, headers = _sign("PUT", "/storage/verify/md5.bin")
+        headers["Content-MD5"] = base64.b64encode(hashlib.md5(b"wrong").digest()).decode()
+
+        resp = client.put(url, content=body, headers=headers)
+        assert resp.status_code == 400
+        assert "<Code>BadDigest</Code>" in resp.text
+        assert not (storage / "verify" / "md5.bin").exists()
+
+    def test_put_correct_md5_succeeds(self, client, storage):
+        body = b"payload"
+        url, headers = _sign("PUT", "/storage/verify/md5-ok.bin")
+        headers["Content-MD5"] = base64.b64encode(hashlib.md5(body).digest()).decode()
+
+        resp = client.put(url, content=body, headers=headers)
+        assert resp.status_code == 200
+        assert (storage / "verify" / "md5-ok.bin").read_bytes() == body
+
+    @pytest.mark.parametrize("bad_md5", ["not-base64!", base64.b64encode(b"short").decode()])
+    def test_put_malformed_md5_returns_invalid_digest(self, client, storage, bad_md5):
+        """A Content-MD5 that is not a base64 16-byte digest → 400 InvalidDigest."""
+        url, headers = _sign("PUT", "/storage/verify/bad-md5.bin")
+        headers["Content-MD5"] = bad_md5
+
+        resp = client.put(url, content=b"payload", headers=headers)
+        assert resp.status_code == 400
+        assert "<Code>InvalidDigest</Code>" in resp.text
+        assert not (storage / "verify" / "bad-md5.bin").exists()
+
+    def test_put_with_real_sha256_succeeds(self, client, storage):
+        body = os.urandom(4096)
+        resp = _put_signed(client, "/storage/verify/signed.bin", body)
+        assert resp.status_code == 200
+        assert (storage / "verify" / "signed.bin").read_bytes() == body
+
+    def test_put_with_wrong_sha256_returns_400(self, client, storage):
+        resp = _put_signed(client, "/storage/verify/badsha.bin", b"actual", declared_body=b"other")
+        assert resp.status_code == 400
+        assert "<Code>XAmzContentSHA256Mismatch</Code>" in resp.text
+        assert not (storage / "verify" / "badsha.bin").exists()
+
+    def test_unsigned_payload_with_correct_length_succeeds(self, client, storage):
+        """UNSIGNED-PAYLOAD with correct Content-Length → 200."""
+        body = b"unsigned payload"
+        resp = _put(client, "/storage/verify/unsigned.bin", body)
+        assert resp.status_code == 200
+        assert (storage / "verify" / "unsigned.bin").read_bytes() == body
+
+    def test_empty_object_with_zero_length_succeeds(self, client, storage):
+        """Legitimately empty object (Content-Length: 0) → 200."""
+        url, headers = _sign("PUT", "/storage/verify/empty.bin")
+        headers["Content-Length"] = "0"
+
+        resp = client.put(url, content=b"", headers=headers)
+        assert resp.status_code == 200
+        assert (storage / "verify" / "empty.bin").read_bytes() == b""
+
+    def test_zero_byte_warning_only_when_replacing_data(self, client, storage, caplog):
+        """The 0-byte warning fires when data is overwritten, not for new empty objects."""
+        with caplog.at_level("WARNING", logger="pythowncloud.routers.s3"):
+            assert _put(client, "/storage/verify/new-empty.bin", b"").status_code == 200
+        assert "0-byte object" not in caplog.text
+
+        assert _put(client, "/storage/verify/emptied.bin", b"data").status_code == 200
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="pythowncloud.routers.s3"):
+            assert _put(client, "/storage/verify/emptied.bin", b"").status_code == 200
+        assert "replaced verify/emptied.bin (4 bytes) with 0-byte object" in caplog.text
+
+    def test_upload_part_with_real_sha256_succeeds(self, client, storage):
+        """Signed-payload UploadPart (boto3/aws-cli over HTTP) assembles correctly."""
+        key = "verify/signed-mp.bin"
+        upload_id = _initiate(client, key)
+        bodies = [os.urandom(2048), os.urandom(1024)]
+        etags = {}
+        for n, body in enumerate(bodies, start=1):
+            resp = _put_signed(
+                client, f"/storage/{key}", body,
+                [("partNumber", str(n)), ("uploadId", upload_id)],
+            )
+            assert resp.status_code == 200, resp.text
+            etags[n] = resp.headers["ETag"]
+
+        resp = _post(
+            client, f"/storage/{key}", [("uploadId", upload_id)], _complete_xml(etags)
+        )
+        assert resp.status_code == 200
+        assert (storage / key).read_bytes() == b"".join(bodies)
+
+    def test_upload_part_with_wrong_sha256_returns_400(self, client, storage):
+        key = "verify/badsha-mp.bin"
+        upload_id = _initiate(client, key)
+        resp = _put_signed(
+            client, f"/storage/{key}", b"actual part",
+            [("partNumber", "1"), ("uploadId", upload_id)],
+            declared_body=b"something else",
+        )
+        assert resp.status_code == 400
+        assert "<Code>XAmzContentSHA256Mismatch</Code>" in resp.text
+        assert not (storage / ".uploads" / f"{upload_id}.part.1").exists()
+
+    def test_complete_after_part_truncated_returns_400(self, client, storage):
+        """CompleteMultipartUpload after part file was truncated → 400 InvalidPart."""
+        key = "verify/truncated.bin"
+        upload_id = _initiate(client, key)
+        bodies = [os.urandom(2048), os.urandom(2048)]
+        etags = {}
+        for n, body in enumerate(bodies, start=1):
+            resp = _put(
+                client, f"/storage/{key}", body,
+                [("partNumber", str(n)), ("uploadId", upload_id)],
+            )
+            assert resp.status_code == 200
+            etags[n] = resp.headers["ETag"]
+
+        # Truncate part 2 to simulate corruption
+        part_file = storage / ".uploads" / f"{upload_id}.part.2"
+        assert part_file.exists()
+        part_file.write_bytes(b"truncated")
+
+        resp = _post(
+            client, f"/storage/{key}", [("uploadId", upload_id)], _complete_xml(etags)
+        )
+
+        assert resp.status_code == 400
+        assert "<Code>InvalidPart</Code>" in resp.text
+        assert not (storage / key).exists()
+
+
+class TestVerifyPayload:
+    """Unit tests for _verify_payload edge cases that TestClient cannot send."""
+
+    @staticmethod
+    def _request(headers: dict) -> Request:
+        raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        return Request({"type": "http", "method": "PUT", "headers": raw, "query_string": b""})
+
+    @pytest.mark.parametrize("value", ["10, 10", "abc", "-1"])
+    def test_malformed_content_length_is_invalid_argument(self, value):
+        error = s3._verify_payload(self._request({"Content-Length": value}), 10, None, "", "k")
+        assert error is not None and error[0] == "InvalidArgument"
+
+    def test_real_sha256_without_computed_digest_is_refused(self):
+        req = self._request({"x-amz-content-sha256": "a" * 64})
+        error = s3._verify_payload(req, 0, None, "", "k")
+        assert error is not None and error[0] == "InternalError"
