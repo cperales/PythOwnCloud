@@ -228,7 +228,7 @@ class TestMultipartUpload:
         )
 
         assert resp.status_code == 400
-        assert "InvalidPartOrder" in resp.text
+        assert "InvalidPart" in resp.text
         assert not (storage / key).exists()
         assert not (storage / "mp" / "missing.bin.tmp").exists()
 
@@ -308,3 +308,108 @@ class TestUploadCap:
 
         asyncio.run(scenario())
         assert peak == 2
+
+
+# ─── Upload verification ───────────────────────────────────────────────────────
+
+class TestUploadVerification:
+    """Verify that uploads are checked against declared metadata (Issue #25)."""
+
+    def _sign_with_sha256(self, method: str, path: str, body: bytes, params=()):
+        """Sign with a real SHA-256 digest instead of UNSIGNED-PAYLOAD."""
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = amz_date[:8]
+        region, service = "us-east-1", "s3"
+        scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+        query = "&".join(
+            f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(params)
+        )
+        canonical_request = (
+            f"{method}\n{path}\n{query}\n"
+            f"host:testserver\nx-amz-date:{amz_date}\n\n"
+            f"host;x-amz-date\n{hashlib.sha256(body).hexdigest()}"
+        )
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+            f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+        )
+
+        key = f"AWS4{S3_SECRET_KEY}".encode()
+        for part in (date_stamp, region, service, "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        signature = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+        headers = {
+            "Authorization": (
+                f"AWS4-HMAC-SHA256 Credential={S3_ACCESS_KEY}/{scope}, "
+                f"SignedHeaders=host;x-amz-date;x-amz-content-sha256, Signature={signature}"
+            ),
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": hashlib.sha256(body).hexdigest(),
+        }
+        return (f"{path}?{query}" if query else path), headers
+
+    def test_put_shorter_than_content_length_returns_400(self, client, storage):
+        """PUT where body is shorter than Content-Length → 400 IncompleteBody."""
+        body = b"short"
+        url, headers = _sign("PUT", "/storage/verify/short.bin")
+        headers["Content-Length"] = str(len(body) + 100)  # declare more than actual
+
+        resp = client.put(url, content=body, headers=headers)
+        assert resp.status_code == 400
+        assert "IncompleteBody" in resp.text
+        assert not (storage / "verify" / "short.bin").exists()
+
+    def test_put_wrong_md5_returns_400(self, client, storage):
+        """PUT with wrong Content-MD5 → 400 BadDigest."""
+        import base64
+        body = b"payload"
+        url, headers = _sign("PUT", "/storage/verify/md5.bin")
+        headers["Content-MD5"] = base64.b64encode(hashlib.md5(b"wrong").digest()).decode()
+
+        resp = client.put(url, content=body, headers=headers)
+        assert resp.status_code == 400
+        assert "BadDigest" in resp.text
+        assert not (storage / "verify" / "md5.bin").exists()
+
+    def test_unsigned_payload_with_correct_length_succeeds(self, client, storage):
+        """UNSIGNED-PAYLOAD with correct Content-Length → 200."""
+        body = b"unsigned payload"
+        resp = _put(client, "/storage/verify/unsigned.bin", body)
+        assert resp.status_code == 200
+        assert (storage / "verify" / "unsigned.bin").read_bytes() == body
+
+    def test_empty_object_with_zero_length_succeeds(self, client, storage):
+        """Legitimately empty object (Content-Length: 0) → 200."""
+        resp = _put(client, "/storage/verify/empty.bin", b"", params=[("content-length", "0")])
+        assert resp.status_code == 200
+        assert (storage / "verify" / "empty.bin").read_bytes() == b""
+
+    def test_complete_after_part_truncated_returns_400(self, client, storage):
+        """CompleteMultipartUpload after part file was truncated → 400 InvalidPart."""
+        key = "verify/truncated.bin"
+        upload_id = _initiate(client, key)
+        bodies = [os.urandom(2048), os.urandom(2048)]
+        etags = {}
+        for n, body in enumerate(bodies, start=1):
+            resp = _put(
+                client, f"/storage/{key}", body,
+                [("partNumber", str(n)), ("uploadId", upload_id)],
+            )
+            assert resp.status_code == 200
+            etags[n] = resp.headers["ETag"]
+
+        # Truncate part 2 to simulate corruption
+        part_file = storage / ".uploads" / f"{upload_id}.part.2"
+        assert part_file.exists()
+        part_file.write_bytes(b"truncated")
+
+        resp = _post(
+            client, f"/storage/{key}", [("uploadId", upload_id)], _complete_xml(etags)
+        )
+
+        assert resp.status_code == 400
+        assert "InvalidPart" in resp.text
+        assert not (storage / key).exists()

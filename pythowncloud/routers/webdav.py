@@ -235,12 +235,27 @@ async def upload_file(
                 h.update(chunk)
                 m.update(chunk)
                 size += len(chunk)
-        os.replace(temp_file, target)
     except ClientDisconnect:
         logger.warning("Client disconnected during WebDAV upload of %s", file_path)
-        return Response(status_code=400)
-    finally:
         temp_file.unlink(missing_ok=True)
+        return Response(status_code=400)
+
+    # Verify Content-Length matches received size
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        declared = int(cl)
+        if size != declared:
+            logger.warning(
+                "WebDAV PUT Content-Length mismatch for %s: declared=%d, received=%d",
+                file_path, declared, size,
+            )
+            temp_file.unlink(missing_ok=True)
+            return Response(
+                content=f"Expected {declared} bytes but received {size} bytes",
+                status_code=400,
+            )
+
+    os.replace(temp_file, target)
 
     # Update database
     if db.get_pool() is not None:

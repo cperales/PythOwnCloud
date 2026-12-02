@@ -38,6 +38,7 @@ from pythowncloud.s3_xml import (
     build_complete_multipart,
     build_copy_object,
     build_error,
+    build_error_with_details,
     build_initiate_multipart,
     build_list_buckets,
     build_list_objects_v2,
@@ -93,6 +94,61 @@ def _write_and_hash(f, chunk: bytes, *hashers) -> None:
     f.write(chunk)
     for h in hashers:
         h.update(chunk)
+
+
+def _verify_payload(
+    request: Request,
+    size: int,
+    sha256_hex: str,
+    md5_hex: str,
+    key: str,
+) -> str | None:
+    """Verify the received body against declared metadata.
+
+    Returns an S3 error code string if verification fails, or None on success.
+    Checks:
+    - Content-Length vs actual bytes received
+    - x-amz-content-sha256 (real digests only, not UNSIGNED-PAYLOAD/STREAMING-*)
+    - Content-MD5 (when present)
+    """
+    # 1. Content-Length check
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        declared = int(cl)
+        if size != declared:
+            logger.warning(
+                "Content-Length mismatch for %s: declared=%d, received=%d",
+                key, declared, size,
+            )
+            return "IncompleteBody"
+
+    # 2. x-amz-content-sha256 check (only real digests)
+    sha_header = request.headers.get("x-amz-content-sha256", "")
+    if sha_header and not sha_header.startswith("UNSIGNED-PAYLOAD") and not sha_header.startswith("STREAMING-"):
+        if sha256_hex != sha_header:
+            logger.warning(
+                "SHA-256 mismatch for %s: declared=%s, computed=%s",
+                key, sha_header, sha256_hex,
+            )
+            return "XAmzContentSHA256Mismatch"
+
+    # 3. Content-MD5 check
+    md5_header = request.headers.get("content-md5")
+    if md5_header:
+        try:
+            import base64
+            expected_md5 = base64.b64decode(md5_header).hex()
+            if md5_hex != expected_md5:
+                logger.warning(
+                    "MD5 mismatch for %s: declared=%s, computed=%s",
+                    key, expected_md5, md5_hex,
+                )
+                return "BadDigest"
+        except Exception:
+            logger.warning("Invalid Content-MD5 header for %s", key)
+            return "BadDigest"
+
+    return None
 
 
 def _concat_parts(part_files: list[Path], temp_file: Path) -> tuple[int, str, str]:
@@ -236,7 +292,30 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                         # the event loop on slow USB 2.0 / SD card storage and on the Pi's CPU
                         # (critical for Pi 3 with concurrent uploads and streaming reads)
                         await asyncio.to_thread(_write_and_hash, f, chunk, h_sha256, h_md5)
+
+            # Verify the received body against declared metadata
+            error_code = _verify_payload(request, size, h_sha256.hexdigest(), h_md5.hexdigest(), key)
+            if error_code:
+                temp_file.unlink(missing_ok=True)
+                return Response(
+                    content=build_error(error_code, f"Expected {request.headers.get('content-length', 'unknown')} bytes but received {size} bytes" if error_code == "IncompleteBody" else
+                                        f"SHA-256 mismatch for {key}" if error_code == "XAmzContentSHA256Mismatch" else
+                                        f"MD5 mismatch for {key}" if error_code == "BadDigest" else "Verification failed"),
+                    media_type="application/xml",
+                    status_code=400,
+                )
+
             os.replace(temp_file, target)
+            # Log when a non-empty object is replaced with 0 bytes (valid S3, but rare)
+            if size == 0 and target.exists() and target.stat().st_size == 0:
+                try:
+                    existing = target.stat()
+                except Exception:
+                    existing = None
+                logger.warning(
+                    "S3 PUT replaced %s with 0-byte object (content-length=%s)",
+                    key, request.headers.get("content-length"),
+                )
         except UploadBusy:
             return _slow_down_response(key)
         except ClientDisconnect:
@@ -605,6 +684,16 @@ async def _upload_part(key: str, upload_id: str, part_number: int, request: Requ
                         # Offload disk write and hashing to the thread pool — avoids blocking
                         # the event loop (critical for Pi 3 with concurrent uploads)
                         await asyncio.to_thread(_write_and_hash, f, chunk, h_md5)
+
+            # Verify the received part against declared metadata
+            error_code = _verify_payload(request, size, "", h_md5.hexdigest(), key)
+            if error_code:
+                part_file.unlink(missing_ok=True)
+                return Response(
+                    content=build_error(error_code, f"Part size mismatch: expected {request.headers.get('content-length', 'unknown')}, received {size}"),
+                    media_type="application/xml",
+                    status_code=400,
+                )
         except UploadBusy:
             return _slow_down_response(key)
         except ClientDisconnect:
@@ -715,6 +804,45 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
                     status_code=400,
                 )
 
+        # Verify part file sizes on disk match recorded sizes
+        recorded_total = 0
+        for part_num in sorted(parts_from_request.keys()):
+            part_key = str(part_num)
+            recorded_size = meta["parts"][part_key]["size"]
+            part_file = uploads_dir / f"{upload_id}.part.{part_num}"
+            if not part_file.exists():
+                logger.warning(
+                    "Part %d file missing for upload %s",
+                    part_num, upload_id,
+                )
+                return Response(
+                    content=build_error_with_details(
+                        "InvalidPart",
+                        f"Part {part_num} file not found",
+                        key=key,
+                        extra={"PartNumber": str(part_num)},
+                    ),
+                    media_type="application/xml",
+                    status_code=400,
+                )
+            actual_size = part_file.stat().st_size
+            if actual_size != recorded_size:
+                logger.warning(
+                    "Part %d size mismatch for upload %s: recorded=%d, on-disk=%d",
+                    part_num, upload_id, recorded_size, actual_size,
+                )
+                return Response(
+                    content=build_error_with_details(
+                        "InvalidPart",
+                        f"Part {part_num} size mismatch: recorded {recorded_size}, actual {actual_size}",
+                        key=key,
+                        extra={"PartNumber": str(part_num), "ActualSize": str(actual_size)},
+                    ),
+                    media_type="application/xml",
+                    status_code=400,
+                )
+            recorded_total += recorded_size
+
         # Concatenate parts to temp file with incremental SHA256
         target = safe_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -744,6 +872,24 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
                 content=build_error("InternalError", "Failed to concatenate parts"),
                 media_type="application/xml",
                 status_code=500,
+            )
+
+        # Verify assembled size matches the sum of part sizes
+        if total_size != recorded_total:
+            logger.warning(
+                "Assembled size mismatch for multipart %s: expected=%d, assembled=%d",
+                key, recorded_total, total_size,
+            )
+            temp_file.unlink(missing_ok=True)
+            return Response(
+                content=build_error_with_details(
+                    "InvalidPart",
+                    f"Assembled size mismatch: expected {recorded_total}, got {total_size}",
+                    key=key,
+                    extra={"PartNumber": "0", "ActualSize": str(total_size)},
+                ),
+                media_type="application/xml",
+                status_code=400,
             )
 
         # Move temp file to final destination (atomic)

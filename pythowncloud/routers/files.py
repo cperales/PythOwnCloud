@@ -103,12 +103,27 @@ async def upload_file(
                 f.write(chunk)
                 h.update(chunk)
                 m.update(chunk)
-        os.replace(temp_file, target)
     except ClientDisconnect:
         logger.warning("Client disconnected during upload of %s", file_path)
-        raise HTTPException(status_code=400, detail="Client disconnected during upload")
-    finally:
         temp_file.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Client disconnected during upload")
+
+    # Verify Content-Length matches received size
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        declared = int(cl)
+        if size != declared:
+            logger.warning(
+                "REST PUT Content-Length mismatch for %s: declared=%d, received=%d",
+                file_path, declared, size,
+            )
+            temp_file.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Expected {declared} bytes but received {size} bytes",
+            )
+
+    os.replace(temp_file, target)
     if db.get_pool() is not None:
         try:
             mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)

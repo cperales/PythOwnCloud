@@ -422,3 +422,30 @@ class TestWebDAVInterruptedUpload:
         assert resp.status_code == 400
         assert client.get("/dav/interrupted.txt", headers=basic_auth_headers).content == b"original"
         assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
+
+class TestWebDAVUploadVerification:
+    """Verify that WebDAV uploads check Content-Length (Issue #25)."""
+
+    def test_put_shorter_than_content_length_returns_400(self, client, basic_auth_headers):
+        """WebDAV PUT with body shorter than Content-Length → 400."""
+        # Send a short body but declare a larger Content-Length
+        resp = client.put(
+            "/dav/verify/short.txt",
+            content=b"short",
+            headers={**basic_auth_headers, "Content-Length": "100"},
+        )
+        assert resp.status_code == 400
+        assert "Expected" in resp.text
+        assert not (Path(config.settings.storage_path) / "verify" / "short.txt").exists()
+
+    def test_put_matches_content_length_succeeds(self, client, basic_auth_headers):
+        """WebDAV PUT with matching Content-Length → 201."""
+        body = b"matching content"
+        resp = client.put(
+            "/dav/verify/match.txt",
+            content=body,
+            headers={**basic_auth_headers, "Content-Length": str(len(body))},
+        )
+        assert resp.status_code == 201
+        assert client.get("/dav/verify/match.txt", headers=basic_auth_headers).content == body
