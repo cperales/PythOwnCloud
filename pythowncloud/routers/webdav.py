@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from pythowncloud.responses import DisconnectAwareFileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
@@ -181,7 +181,7 @@ async def get_file(
         raise HTTPException(status_code=400, detail="Cannot GET a directory")
 
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    return FileResponse(path=str(target), media_type=media_type, filename=target.name)
+    return DisconnectAwareFileResponse(path=str(target), media_type=media_type, filename=target.name)
 
 
 @router.head("/{file_path:path}")

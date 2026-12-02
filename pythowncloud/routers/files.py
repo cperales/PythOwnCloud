@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from pythowncloud.responses import DisconnectAwareFileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.config import settings
@@ -76,7 +76,7 @@ async def get_file(file_path: str, _key: str = Depends(verify_api_key_or_session
             total=len(items),
         )
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    return FileResponse(path=str(target), media_type=media_type, filename=target.name)
+    return DisconnectAwareFileResponse(path=str(target), media_type=media_type, filename=target.name)
 
 
 @router.put("/files/{file_path:path}")
