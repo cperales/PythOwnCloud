@@ -1,5 +1,8 @@
 """Shared helpers: path safety, checksum, file metadata, breadcrumbs."""
+import asyncio
 import hashlib
+import logging
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -7,6 +10,9 @@ from fastapi import HTTPException
 
 from pythowncloud.config import settings
 from pythowncloud.models import FileInfo
+import pythowncloud.thumbnails as thumbnails
+
+logger = logging.getLogger(__name__)
 
 
 def get_storage() -> Path:
@@ -79,3 +85,18 @@ def _parent_url(path: str) -> str:
     if parent == ".":
         return "/browse/"
     return f"/browse/{parent}/"
+
+
+async def remove_directory(target: Path, rel: str) -> None:
+    """Delete a storage directory and its thumbnails without blocking the event loop.
+
+    rmtree on a large folder (thousands of files on a USB disk) can take a
+    long time, so it runs in a worker thread. The directory's thumbnails are
+    removed too; thumbnail failures are logged, not raised.
+    """
+    await asyncio.to_thread(shutil.rmtree, target)
+    thumbnails.invalidate_cache_for_directory(rel)
+    try:
+        await asyncio.to_thread(thumbnails.remove_thumbnail_tree, rel)
+    except Exception:
+        logger.warning("Thumbnail cleanup failed for directory %s", rel, exc_info=True)

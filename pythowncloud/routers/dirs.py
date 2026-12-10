@@ -1,12 +1,11 @@
 """Directory API: POST /mkdir/*, DELETE /dirs/*."""
 import logging
-import shutil
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from pythowncloud.auth import verify_api_key_or_session
-from pythowncloud.helpers import get_storage, safe_path
+from pythowncloud.helpers import get_storage, remove_directory, safe_path
 from pythowncloud.cache import invalidate_listing_cache
 import pythowncloud.db as db
 
@@ -25,7 +24,7 @@ async def delete_directory(dir_path: str, _auth: str = Depends(verify_api_key_or
         raise HTTPException(status_code=400, detail="Not a directory")
 
     rel = str(target.relative_to(get_storage()))
-    shutil.rmtree(target)
+    await remove_directory(target, rel)
 
     invalidate_listing_cache(rel)
 

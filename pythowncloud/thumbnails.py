@@ -5,6 +5,7 @@ Supports WebP output with configurable dimensions and quality.
 
 import asyncio
 import logging
+import shutil
 import time
 from collections import deque
 from pathlib import Path
@@ -252,6 +253,22 @@ def invalidate_cache_for_directory(dir_path: str) -> None:
     keys_to_remove = [k for k in _thumb_exists_cache if k.startswith(prefix)]
     for k in keys_to_remove:
         _thumb_exists_cache.pop(k, None)
+
+
+def remove_thumbnail_tree(dir_rel_path: str) -> None:
+    """Delete the thumbnails of everything under a deleted directory.
+
+    Blocking (rmtree): call it through asyncio.to_thread(). Never removes the
+    thumbnails root itself. Clear the exists-cache separately, on the event
+    loop, with invalidate_cache_for_directory().
+    """
+    if dir_rel_path in ("", "."):
+        return
+    root = settings.thumbnails_path.resolve()
+    tree = (root / dir_rel_path).resolve()
+    if tree == root or not tree.is_relative_to(root):
+        return
+    shutil.rmtree(tree, ignore_errors=True)
 
 
 def move_thumbnail(source_rel_path: str, dest_rel_path: str) -> None:

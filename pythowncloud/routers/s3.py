@@ -29,12 +29,12 @@ from starlette.requests import ClientDisconnect
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.cache import invalidate_listing_cache
 from pythowncloud.config import settings
-from pythowncloud.helpers import declared_content_length, get_storage, safe_path
+from pythowncloud.helpers import declared_content_length, get_storage, remove_directory, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.s3_auth import verify_s3_auth
-from pythowncloud.uploads import finalize_upload, new_temp_path
+from pythowncloud.uploads import finalize_upload_async, new_temp_path
 from pythowncloud.s3_xml import (
     build_abort_multipart,
     build_complete_multipart,
@@ -329,7 +329,7 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
             # Size of the object being overwritten, captured before the replace
             previous_size = target.stat().st_size if size == 0 and target.is_file() else 0
-            finalize_upload(temp_file, target)
+            await finalize_upload_async(temp_file, target)
             # Log when a non-empty object is replaced with 0 bytes (valid S3, but rare)
             if previous_size > 0:
                 logger.warning(
@@ -567,12 +567,11 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
         target = safe_path(key)
 
         if target.is_dir():
-            # Delete directory recursively
-            import shutil
-            shutil.rmtree(target)
+            # Delete directory recursively, with its thumbnails
+            rel = str(target.relative_to(get_storage()))
+            await remove_directory(target, rel)
             if db.get_pool() is not None:
                 try:
-                    rel = str(target.relative_to(get_storage()))
                     await db.delete_directory_rows(rel)
                 except Exception:
                     pass
@@ -905,7 +904,7 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
 
         # Move temp file to final destination (atomic on same fs, staged copy otherwise)
         try:
-            finalize_upload(temp_file, target)
+            await finalize_upload_async(temp_file, target)
         except Exception as e:
             temp_file.unlink(missing_ok=True)
             logger.error("Failed to move file to final location: %s", e, exc_info=True)

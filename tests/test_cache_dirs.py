@@ -241,3 +241,192 @@ class TestRelocatedThumbnails:
         r2 = client.get("/thumb/relocated-photo.png", headers={"X-API-Key": API_KEY})
         assert r2.status_code == 200
         assert r2.content == thumb.read_bytes()
+
+# ─── The cross-device copy must not block the event loop ─────────────────────
+
+
+def _exdev_once(monkeypatch):
+    """Make the first os.replace() raise EXDEV, as with staging on another disk."""
+    real_replace = os.replace
+    first = True
+
+    def replace(s, d):
+        nonlocal first
+        if first:
+            first = False
+            raise OSError(errno.EXDEV, "simulated cross-device rename")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+class TestFinalizeDoesNotBlock:
+    def test_server_answers_while_an_upload_is_copied_across_devices(
+        self, relocated, monkeypatch
+    ):
+        """A slow cross-device copy must run off the event loop.
+
+        The copy is held open until /health has answered. If finalize_upload()
+        ran on the event loop, /health could only answer after the copy was
+        released by the timeout, and the copy would already be finished.
+        """
+        import asyncio
+        import threading
+
+        import httpx
+
+        import pythowncloud.main as main
+
+        storage, _ = relocated
+        _exdev_once(monkeypatch)
+
+        copy_started = threading.Event()
+        release_copy = threading.Event()
+        copy_finished = threading.Event()
+        real_copy = shutil.copyfileobj
+
+        def slow_copy(src, dst, length=0):
+            copy_started.set()
+            release_copy.wait(timeout=5)
+            real_copy(src, dst, length)
+            copy_finished.set()
+
+        monkeypatch.setattr(uploads.shutil, "copyfileobj", slow_copy)
+
+        async def scenario():
+            transport = httpx.ASGITransport(app=main.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                upload = asyncio.create_task(
+                    c.put(
+                        "/files/big.bin",
+                        content=b"x" * 4096,
+                        headers={"X-API-Key": API_KEY},
+                    )
+                )
+                await asyncio.to_thread(copy_started.wait, 5)
+                health = await asyncio.wait_for(c.get("/health"), timeout=10)
+                answered_during_copy = not copy_finished.is_set()
+                release_copy.set()
+                return health, answered_during_copy, await upload
+
+        health, answered_during_copy, upload = asyncio.run(scenario())
+
+        assert health.status_code == 200
+        assert answered_during_copy, "/health was blocked until the copy finished"
+        assert upload.status_code == 200
+        assert (storage / "big.bin").read_bytes() == b"x" * 4096
+
+
+# ─── Staged copies are hidden and cleaned up after a crash ───────────────────
+
+
+class TestStagedCopies:
+    def test_staged_copy_is_hidden_while_in_flight(self, relocated, monkeypatch):
+        storage, cache = relocated
+        (cache / "uploads").mkdir(parents=True)
+        src = cache / "uploads" / "tmp-1"
+        src.write_bytes(b"payload")
+        target = storage / "photo.jpg"
+        _exdev_once(monkeypatch)
+
+        seen = {}
+        real_copy = shutil.copyfileobj
+
+        def spy_copy(fsrc, fdst, length=0):
+            seen["staged"] = Path(fdst.name).name
+            seen["markers"] = [p.name for p in (cache / "uploads").glob("staged-*")]
+            real_copy(fsrc, fdst, length)
+
+        monkeypatch.setattr(uploads.shutil, "copyfileobj", spy_copy)
+        uploads.finalize_upload(src, target)
+
+        assert seen["staged"].startswith(uploads.STAGED_PREFIX)
+        assert len(seen["markers"]) == 1, "the in-flight copy should be recorded"
+        assert target.read_bytes() == b"payload"
+        # marker and staged copy are gone once the move is done
+        assert list((cache / "uploads").glob("staged-*")) == []
+        assert [p.name for p in storage.iterdir()] == ["photo.jpg"]
+
+    def _orphan(self, cache, staged, age_hours):
+        """Leave a marker as a crash mid-copy would, aged by age_hours."""
+        (cache / "uploads").mkdir(parents=True, exist_ok=True)
+        marker = cache / "uploads" / "staged-abc"
+        marker.write_text(str(staged))
+        old = marker.stat().st_mtime - age_hours * 3600
+        os.utime(marker, (old, old))
+        return marker
+
+    def test_cleanup_removes_an_orphaned_staged_copy(self, relocated):
+        storage, cache = relocated
+        staged = storage / "sub" / (uploads.STAGED_PREFIX + "abc")
+        staged.parent.mkdir()
+        staged.write_bytes(b"half a file")
+        marker = self._orphan(cache, staged, age_hours=48)
+
+        uploads._cleanup_sync()
+
+        assert not staged.exists()
+        assert not marker.exists()
+
+    def test_cleanup_keeps_a_recent_staged_copy(self, relocated):
+        storage, cache = relocated
+        staged = storage / (uploads.STAGED_PREFIX + "abc")
+        staged.write_bytes(b"copy in progress")
+        marker = self._orphan(cache, staged, age_hours=0)
+
+        uploads._cleanup_sync()
+
+        assert staged.exists()
+        assert marker.exists()
+
+    def test_cleanup_never_deletes_outside_storage_or_other_names(
+        self, relocated, tmp_path
+    ):
+        storage, cache = relocated
+        outside = tmp_path / (uploads.STAGED_PREFIX + "abc")
+        outside.write_bytes(b"not ours")
+        user_file = storage / "notes.txt"
+        user_file.write_bytes(b"user data")
+
+        self._orphan(cache, outside, age_hours=48)
+        uploads._cleanup_sync()
+        self._orphan(cache, user_file, age_hours=48)
+        uploads._cleanup_sync()
+
+        assert outside.exists()
+        assert user_file.exists()
+        assert list((cache / "uploads").glob("staged-*")) == []
+
+
+# ─── Directory deletes run off the loop and take their thumbnails along ──────
+
+
+class TestDirectoryDelete:
+    def test_delete_dir_removes_its_thumbnails(self, client, relocated):
+        storage, cache = relocated
+        (storage / "album" / "2026").mkdir(parents=True)
+        (storage / "album" / "2026" / "a.jpg").write_bytes(b"jpg")
+        thumbs = cache / "thumbnails"
+        (thumbs / "album" / "2026").mkdir(parents=True)
+        (thumbs / "album" / "2026" / "a.jpg.webp").write_bytes(b"webp")
+        (thumbs / "keep.jpg.webp").write_bytes(b"webp")
+
+        r = client.delete("/dirs/album", headers={"X-API-Key": API_KEY})
+
+        assert r.status_code == 200
+        assert not (storage / "album").exists()
+        assert not (thumbs / "album").exists()
+        assert (thumbs / "keep.jpg.webp").exists()
+
+    def test_thumbnail_tree_removal_never_leaves_the_thumbnails_root(self, relocated):
+        _, cache = relocated
+        thumbs = cache / "thumbnails"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        (thumbs / "keep.jpg.webp").write_bytes(b"webp")
+        (cache / "sibling").mkdir()
+
+        for rel in ("", ".", "..", "../sibling"):
+            thumbnails.remove_thumbnail_tree(rel)
+
+        assert (thumbs / "keep.jpg.webp").exists()
+        assert (cache / "sibling").exists()
