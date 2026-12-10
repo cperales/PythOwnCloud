@@ -118,7 +118,9 @@ async def upsert_file(
     md5: str = "",
 ) -> None:
     """Upsert a file record. INSERT ... ON CONFLICT DO UPDATE."""
-    if _conn is None:
+    # "." is the storage root (mkdir or a directory marker naming it): a row for
+    # it would be listed as a "./" folder inside itself.
+    if _conn is None or path == ".":
         return
     # Convert datetime to ISO 8601 string
     modified_str = modified_at.isoformat()

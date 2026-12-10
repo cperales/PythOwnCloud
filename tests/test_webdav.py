@@ -462,3 +462,38 @@ class TestWebDAVUploadVerification:
         )
         assert resp.status_code == 201
         assert client.get("/dav/verify/match.txt", headers=basic_auth_headers).content == body
+
+
+# ─── Storage root protection ───────────────────────────────────────────────────
+
+class TestStorageRootProtection:
+    @pytest.fixture
+    def keep(self):
+        target = Path(config.settings.storage_path) / "root-keep.txt"
+        target.write_bytes(b"keep me")
+        yield target
+        target.unlink(missing_ok=True)
+
+    def test_delete_root_is_refused(self, client, basic_auth_headers, keep):
+        resp = client.delete("/dav/", headers=basic_auth_headers)
+
+        assert resp.status_code == 403
+        assert keep.read_bytes() == b"keep me"
+
+    @pytest.mark.parametrize("method", ["COPY", "MOVE"])
+    def test_root_as_destination_is_refused(self, client, basic_auth_headers, keep, method):
+        headers = {**basic_auth_headers, "Destination": "http://testserver/dav/", "Overwrite": "T"}
+
+        resp = client.request(method, "/dav/root-keep.txt", headers=headers)
+
+        assert resp.status_code == 403
+        assert keep.read_bytes() == b"keep me"
+
+    @pytest.mark.parametrize("method", ["COPY", "MOVE"])
+    def test_root_as_source_is_refused(self, client, basic_auth_headers, keep, method):
+        headers = {**basic_auth_headers, "Destination": "http://testserver/dav/root-dest"}
+
+        resp = client.request(method, "/dav/", headers=headers)
+
+        assert resp.status_code == 403
+        assert not (Path(config.settings.storage_path) / "root-dest").exists()

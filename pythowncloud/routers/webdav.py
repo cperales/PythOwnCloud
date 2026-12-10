@@ -217,7 +217,7 @@ async def upload_file(
     _auth: str = Depends(verify_basic_auth),
 ):
     """PUT /dav/{file_path} — upload a file (WebDAV client sends raw binary)."""
-    target = safe_path(file_path)
+    target = safe_path(file_path, allow_root=False)
     if target.is_dir():
         raise HTTPException(status_code=400, detail="Cannot overwrite a directory")
 
@@ -301,7 +301,7 @@ async def delete_item(
     _auth: str = Depends(verify_basic_auth),
 ):
     """DELETE /dav/{file_path} — delete a file or directory."""
-    target = safe_path(file_path)
+    target = safe_path(file_path, allow_root=False)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
 
@@ -376,7 +376,7 @@ async def move_item(
     _auth: str = Depends(verify_basic_auth),
 ):
     """MOVE /dav/{file_path} — move/rename a file or directory (Destination header)."""
-    source = safe_path(file_path)
+    source = safe_path(file_path, allow_root=False)
     if not source.exists():
         raise HTTPException(status_code=404, detail="Source not found")
 
@@ -393,7 +393,7 @@ async def move_item(
         raise HTTPException(status_code=400, detail="Invalid Destination path")
     dest_rel_path = dest_path[5:].lstrip("/")
 
-    dest = safe_path(dest_rel_path)
+    dest = safe_path(dest_rel_path, allow_root=False)
 
     # Check if source and dest are the same
     if source.resolve() == dest.resolve():
@@ -446,7 +446,7 @@ async def copy_item(
     _auth: str = Depends(verify_basic_auth),
 ):
     """COPY /dav/{file_path} — copy a file or directory (Destination header)."""
-    source = safe_path(file_path)
+    source = safe_path(file_path, allow_root=False)
     if not source.exists():
         raise HTTPException(status_code=404, detail="Source not found")
 
@@ -462,7 +462,7 @@ async def copy_item(
         raise HTTPException(status_code=400, detail="Invalid Destination path")
     dest_rel_path = dest_path[5:].lstrip("/")
 
-    dest = safe_path(dest_rel_path)
+    dest = safe_path(dest_rel_path, allow_root=False)
 
     # Check if destination already exists
     overwrite_header = request.headers.get("Overwrite", "T").upper()

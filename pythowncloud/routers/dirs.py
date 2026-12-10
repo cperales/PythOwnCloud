@@ -16,7 +16,7 @@ router = APIRouter()
 
 @router.delete("/dirs/{dir_path:path}")
 async def delete_directory(dir_path: str, _auth: str = Depends(verify_api_key_or_session)):
-    target = safe_path(dir_path)
+    target = safe_path(dir_path, allow_root=False)
 
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
