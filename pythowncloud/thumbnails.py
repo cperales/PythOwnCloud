@@ -5,6 +5,7 @@ Supports WebP output with configurable dimensions and quality.
 
 import asyncio
 import logging
+import shutil
 import time
 from collections import deque
 from pathlib import Path
@@ -24,8 +25,8 @@ THUMBABLE_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 # ─── Module state ──────────────────────────────────────────────────────────
 
-STORAGE = Path(settings.storage_path)
-THUMBS_DIR = settings.thumbnails_path
+# NOTE: resolved from settings on every use (not frozen at import), so a
+# relocated thumbnails dir (POC_THUMBNAILS_DIR) or a test override takes effect.
 
 _semaphore: asyncio.Semaphore | None = None
 _thumb_exists_cache: TTLCache[str, bool] = TTLCache(
@@ -50,8 +51,8 @@ def _get_semaphore() -> asyncio.Semaphore:
 # ─── Path resolution ───────────────────────────────────────────────────────
 
 def thumb_path_for(rel_path: str) -> Path:
-    """Given 'photos/2026/sunset.jpg', return Path('.thumbnails/photos/2026/sunset.jpg.webp')."""
-    return THUMBS_DIR / (rel_path + ".webp")
+    """Given 'photos/2026/sunset.jpg', return Path('<thumbnails>/photos/2026/sunset.jpg.webp')."""
+    return settings.thumbnails_path / (rel_path + ".webp")
 
 
 def is_thumbable(extension: str | None) -> bool:
@@ -209,7 +210,7 @@ async def ensure_thumbnail(rel_path: str, extension: str) -> Path | None:
         return tp
 
     # Check source exists
-    source = STORAGE / rel_path
+    source = Path(settings.storage_path) / rel_path
     if not source.exists():
         _thumb_exists_cache[rel_path] = False
         return None
@@ -252,6 +253,22 @@ def invalidate_cache_for_directory(dir_path: str) -> None:
     keys_to_remove = [k for k in _thumb_exists_cache if k.startswith(prefix)]
     for k in keys_to_remove:
         _thumb_exists_cache.pop(k, None)
+
+
+def remove_thumbnail_tree(dir_rel_path: str) -> None:
+    """Delete the thumbnails of everything under a deleted directory.
+
+    Blocking (rmtree): call it through asyncio.to_thread(). Never removes the
+    thumbnails root itself. Clear the exists-cache separately, on the event
+    loop, with invalidate_cache_for_directory().
+    """
+    if dir_rel_path in ("", "."):
+        return
+    root = settings.thumbnails_path.resolve()
+    tree = (root / dir_rel_path).resolve()
+    if tree == root or not tree.is_relative_to(root):
+        return
+    shutil.rmtree(tree, ignore_errors=True)
 
 
 def move_thumbnail(source_rel_path: str, dest_rel_path: str) -> None:

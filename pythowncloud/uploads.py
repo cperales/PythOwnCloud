@@ -5,11 +5,15 @@ Removes abandoned uploads older than configured age:
 - .meta file: metadata JSON with upload_id, created_at
 - .part.* files: numbered part data files
 - .part.* files whose .meta is gone, and tmp-* files left by a crash
+- staged copies left in storage by a crash during a cross-device move
 """
 
 import asyncio
+import errno
 import json
 import logging
+import os
+import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,10 +26,92 @@ _CLEANUP_INTERVAL_SECONDS = 3600
 
 
 def new_temp_path() -> Path:
-    """Return a unique temp path in .uploads, on the storage volume so os.replace() is atomic."""
+    """Return a unique temp path in the upload staging dir (.uploads by default).
+
+    The staging dir may live on a different filesystem from storage_path
+    (POC_TUS_UPLOAD_DIR), so completed uploads must go through
+    finalize_upload() rather than a bare os.replace().
+    """
     uploads_dir = settings.tus_upload_path
     uploads_dir.mkdir(parents=True, exist_ok=True)
     return uploads_dir / f"tmp-{uuid.uuid4().hex}"
+
+
+# Prefix of the staged copy that finalize_upload() writes next to the target
+# on a cross-device move. The leading dot keeps it out of the scanner and of
+# filesystem listings while the copy is in flight.
+STAGED_PREFIX = ".poc-staging-"
+
+# Marker files in the staging dir that record where each in-flight staged
+# copy lives, so a copy orphaned by a crash or power cut can be found and
+# removed by the periodic cleanup without walking the whole storage tree.
+_STAGED_MARKER_PREFIX = "staged-"
+
+
+def finalize_upload(temp_file: Path, target: Path) -> None:
+    """Move a completed upload from the staging dir to its final location.
+
+    Blocking: call it through finalize_upload_async() from async code.
+
+    Same filesystem (the default): os.replace(), atomic.
+
+    Cross-device (POC_TUS_UPLOAD_DIR on different storage): os.replace()
+    fails with EXDEV, so fall back to copying into a hidden staged file
+    inside the destination directory, fsync it, then os.replace() it into
+    place: a half-copied file never appears under its final name. A marker
+    in the staging dir records the staged file until the move is done, so
+    the periodic cleanup can remove it if the process dies mid-copy. On any
+    failure the staged copy is removed and the exception propagates;
+    callers clean up the staging file.
+    """
+    try:
+        os.replace(temp_file, target)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+
+    st = temp_file.stat()
+    token = uuid.uuid4().hex
+    staged = target.with_name(STAGED_PREFIX + token)
+    # The temp file lives in the staging dir, which the periodic cleanup scans
+    marker = temp_file.parent / (_STAGED_MARKER_PREFIX + token)
+    marker.write_text(str(staged))
+    try:
+        with open(temp_file, "rb") as src, open(staged, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        # Preserve the staging file's timestamps so DB metadata stays consistent
+        os.utime(staged, (st.st_atime, st.st_mtime))
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+    temp_file.unlink(missing_ok=True)
+
+
+async def finalize_upload_async(temp_file: Path, target: Path) -> None:
+    """finalize_upload() in a worker thread.
+
+    A cross-device move copies and fsyncs the whole file, which can take tens
+    of seconds for a large upload on a USB disk; running it on the event loop
+    would stall every other request until it finished.
+    """
+    await asyncio.to_thread(finalize_upload, temp_file, target)
+
+
+def _remove_orphaned_staged_copy(marker: Path) -> None:
+    """Remove the staged copy a stale marker points at, then the marker."""
+    staged = Path(marker.read_text().strip())
+    storage = Path(settings.storage_path).resolve()
+    # Only ever delete our own staged files inside storage
+    if staged.name.startswith(STAGED_PREFIX) and staged.resolve().is_relative_to(storage):
+        staged.unlink(missing_ok=True)
+        logger.info("Cleaned up orphaned staged copy %s", staged)
+    else:
+        logger.warning("Ignoring staged marker %s pointing at %s", marker.name, staged)
+    marker.unlink(missing_ok=True)
 
 
 def _cleanup_sync() -> None:
@@ -66,6 +152,14 @@ def _cleanup_sync() -> None:
                 logger.info("Cleaned up leftover upload file %s", leftover.name)
         except OSError:
             logger.warning("Failed to remove %s during cleanup", leftover, exc_info=True)
+
+    # Staged copies orphaned by a crash during a cross-device finalize_upload()
+    for marker in uploads_dir.glob(_STAGED_MARKER_PREFIX + "*"):
+        try:
+            if marker.stat().st_mtime < cutoff.timestamp():
+                _remove_orphaned_staged_copy(marker)
+        except OSError:
+            logger.warning("Failed to process %s during cleanup", marker, exc_info=True)
 
 
 async def cleanup_abandoned_uploads() -> None:

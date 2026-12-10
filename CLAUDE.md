@@ -39,7 +39,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 **Entry point**: `entrypoint.py` → `pythowncloud/main.py` (FastAPI app with lifespan, middleware, router mounting).
 
-**Configuration**: `pythowncloud/config.py` uses Pydantic BaseSettings with `env_prefix="POC_"`. All settings come from `.env` or environment variables.
+**Configuration**: `pythowncloud/config.py` uses Pydantic BaseSettings with `env_prefix="POC_"`. All settings come from `.env` or environment variables. `POC_THUMBNAILS_DIR` and `POC_TUS_UPLOAD_DIR` optionally relocate the two write-heaviest folders (thumbnails, upload staging) to faster storage; when unset they stay as hidden `.thumbnails/` and `.uploads/` inside `POC_STORAGE_PATH`.
 
 **Database**: aiosqlite (async SQLite) with WAL mode. Schema has `files` table (path as PK, checksums, metadata) and `sessions` table. DB can live on a separate, faster disk (`POC_DB_PATH_DIR`) from file storage (`POC_STORAGE_PATH`).
 
@@ -62,7 +62,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 **Key modules**:
 - `thumbnails.py` — ffmpeg-based WebP thumbnail generation with burst detection (defers during bulk uploads to avoid Pi 3 resource contention)
 - `scanner.py` — walks filesystem, computes SHA256+MD5 checksums, reconciles with DB
-- `uploads.py` — cleanup for abandoned TUS and S3 multipart uploads
+- `uploads.py` — `new_temp_path()` staging for all PUT uploads, `finalize_upload()` / `finalize_upload_async()` cross-device-safe completion, and cleanup for abandoned S3 multipart uploads and orphaned staged copies
 - `cache.py` — TTLCache (30s) for directory listings, invalidated on mutations
 - `helpers.py` — path safety (prevents directory traversal), checksums, breadcrumbs
 - `responses.py` — `DisconnectAwareFileResponse`, a `FileResponse` that stops reading the file when the client disconnects
@@ -71,7 +71,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 ## Key Patterns
 
-- **Streaming uploads**: All upload handlers (REST, WebDAV, S3) stream to temp files then atomic-rename to final path. S3 multipart concatenates parts with incremental SHA256 hashing.
+- **Streaming uploads**: All upload handlers (REST, WebDAV, S3) stream to temp files in the staging dir, then `await uploads.finalize_upload_async(temp_file, target)` — never a bare `os.replace()`: the staging dir (`POC_TUS_UPLOAD_DIR`) may live on a different filesystem from storage, where `os.replace` fails with EXDEV. The helper falls back to a staged copy (hidden `.poc-staging-<uuid>` next to the target, recorded by a `staged-<uuid>` marker in the staging dir so the periodic cleanup removes it after a crash) + fsync + replace, in a worker thread so the event loop keeps serving other requests. Likewise, directory deletes go through `helpers.remove_directory()` (rmtree off the loop, plus the directory's thumbnails). S3 multipart concatenates parts with incremental SHA256 hashing.
 - **File downloads**: Serve files with `responses.DisconnectAwareFileResponse`, never a bare `FileResponse`. With the pinned Starlette and uvicorn, a plain `FileResponse` keeps reading the whole file after the client hangs up (issue #27).
 - **Path safety**: `helpers.safe_path()` resolves user paths and blocks directory traversal. Always use it for user-supplied paths.
 - **Burst-aware thumbnails**: `thumbnails.record_upload()` must be called after uploads. `thumbnails.should_defer_thumbnail()` gates whether to generate thumbnails inline.
@@ -80,7 +80,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 ## Testing
 
-Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`, `test_download_disconnect.py` (downloads stop when the client hangs up, including one test against a real uvicorn).
+Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`, `test_cache_dirs.py` (relocated thumbnails/uploads dirs incl. simulated EXDEV, a non-blocking cross-device copy, orphaned staged copies, directory deletes with thumbnails), `test_download_disconnect.py` (downloads stop when the client hangs up, including one test against a real uvicorn).
 
 ## Deployment
 

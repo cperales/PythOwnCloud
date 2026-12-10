@@ -55,6 +55,13 @@ class Settings(BaseSettings):
     # Phase 5: TUS resumable uploads
     tus_max_age_hours: int = 24                        # cleanup abandoned uploads after N hours
 
+    # Optional: relocate the two write-heaviest folders to faster storage
+    # (e.g. an internal NVMe/SSD) instead of keeping them inside storage_path.
+    # When empty (the default), .thumbnails/ and .uploads/ stay hidden inside
+    # storage_path exactly as before, so existing installs are unaffected.
+    thumbnails_dir: str = ""
+    tus_upload_dir: str = ""
+
     # Phase 5.2: S3-compatible API
     s3_access_key: str = "pythowncloud"               # AWS access key ID
     s3_secret_key: str = ""                           # AWS secret access key (required)
@@ -98,12 +105,24 @@ class Settings(BaseSettings):
 
     @property
     def thumbnails_path(self) -> Path:
-        """Path to the thumbnails directory (hidden in storage)."""
+        """Path to the thumbnails directory.
+
+        Uses thumbnails_dir when set (POC_THUMBNAILS_DIR), otherwise the
+        hidden .thumbnails folder inside storage_path.
+        """
+        if self.thumbnails_dir:
+            return Path(self.thumbnails_dir)
         return Path(self.storage_path) / ".thumbnails"
 
     @property
     def tus_upload_path(self) -> Path:
-        """Path to the TUS partial uploads directory (hidden in storage)."""
+        """Path to the upload staging directory.
+
+        Uses tus_upload_dir when set (POC_TUS_UPLOAD_DIR), otherwise the
+        hidden .uploads folder inside storage_path.
+        """
+        if self.tus_upload_dir:
+            return Path(self.tus_upload_dir)
         return Path(self.storage_path) / ".uploads"
 
 

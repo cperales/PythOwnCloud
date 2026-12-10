@@ -16,7 +16,7 @@ from pythowncloud.auth import verify_api_key_or_session
 from pythowncloud.models import DirectoryListing, FileInfo, MoveRequest, UploadResponse
 from pythowncloud.helpers import declared_content_length, get_storage, safe_path, file_info
 from pythowncloud.cache import _listing_cache, invalidate_listing_cache
-from pythowncloud.uploads import new_temp_path
+from pythowncloud.uploads import finalize_upload_async, new_temp_path
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 
@@ -123,9 +123,9 @@ async def upload_file(
                 detail=f"Expected {declared} bytes but received {size} bytes",
             )
 
-        os.replace(temp_file, target)
+        await finalize_upload_async(temp_file, target)
     finally:
-        # No-op after a successful os.replace; removes the partial file on any failure
+        # No-op after a successful move; removes the partial file on any failure
         temp_file.unlink(missing_ok=True)
     if db.get_pool() is not None:
         try:

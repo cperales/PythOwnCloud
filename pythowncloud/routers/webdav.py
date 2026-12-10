@@ -19,9 +19,9 @@ from pythowncloud.responses import DisconnectAwareFileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
-from pythowncloud.helpers import declared_content_length, get_storage, safe_path
+from pythowncloud.helpers import declared_content_length, get_storage, remove_directory, safe_path
 from pythowncloud.cache import invalidate_listing_cache
-from pythowncloud.uploads import new_temp_path
+from pythowncloud.uploads import finalize_upload_async, new_temp_path
 from pythowncloud.webdav_xml import build_propfind_response
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
@@ -255,9 +255,9 @@ async def upload_file(
                 status_code=400,
             )
 
-        os.replace(temp_file, target)
+        await finalize_upload_async(temp_file, target)
     finally:
-        # No-op after a successful os.replace; removes the partial file on any failure
+        # No-op after a successful move; removes the partial file on any failure
         temp_file.unlink(missing_ok=True)
 
     # Update database
@@ -308,8 +308,8 @@ async def delete_item(
     rel = str(target.relative_to(get_storage()))
 
     if target.is_dir():
-        # Delete directory and all contents
-        shutil.rmtree(target)
+        # Delete directory, all contents and their thumbnails
+        await remove_directory(target, rel)
         if db.get_pool() is not None:
             try:
                 await db.delete_directory_rows(rel)
