@@ -402,16 +402,23 @@ class TestStagedCopies:
 
 
 class TestDirectoryDelete:
-    def test_delete_dir_removes_its_thumbnails(self, client, relocated):
+    def test_delete_dir_removes_its_thumbnails(self, relocated):
+        import pythowncloud.main as main
+
         storage, cache = relocated
         (storage / "album" / "2026").mkdir(parents=True)
         (storage / "album" / "2026" / "a.jpg").write_bytes(b"jpg")
+        (storage / "keep.jpg").write_bytes(b"jpg")
         thumbs = cache / "thumbnails"
         (thumbs / "album" / "2026").mkdir(parents=True)
         (thumbs / "album" / "2026" / "a.jpg.webp").write_bytes(b"webp")
         (thumbs / "keep.jpg.webp").write_bytes(b"webp")
 
-        r = client.delete("/dirs/album", headers={"X-API-Key": API_KEY})
+        # Start the app only now: on a fresh DB it scans storage in the
+        # background and deletes thumbnails whose source it did not see, so
+        # every file must exist before that scan starts.
+        with TestClient(main.app) as client:
+            r = client.delete("/dirs/album", headers={"X-API-Key": API_KEY})
 
         assert r.status_code == 200
         assert not (storage / "album").exists()
