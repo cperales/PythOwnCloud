@@ -85,7 +85,7 @@ async def upload_file(
     request: Request,
     _auth: str = Depends(verify_api_key_or_session),
 ):
-    target = safe_path(file_path)
+    target = safe_path(file_path, allow_root=False)
     if target.is_dir():
         raise HTTPException(status_code=400, detail="Cannot overwrite a directory")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +165,7 @@ async def upload_file(
 
 @router.delete("/files/{file_path:path}")
 async def delete_file(file_path: str, _auth: str = Depends(verify_api_key_or_session)):
-    target = safe_path(file_path)
+    target = safe_path(file_path, allow_root=False)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
     if target.is_dir():
@@ -193,8 +193,8 @@ async def delete_file(file_path: str, _auth: str = Depends(verify_api_key_or_ses
 async def move_file(req: MoveRequest, _auth: str = Depends(verify_api_key_or_session)):
     source_path = req.source.strip("/")
     dest_path = req.destination.strip("/")
-    source = safe_path(source_path)
-    dest = safe_path(dest_path)
+    source = safe_path(source_path, allow_root=False)
+    dest = safe_path(dest_path, allow_root=False)
     if not source.exists():
         raise HTTPException(status_code=404, detail="Source not found")
     if source.resolve() == dest.resolve():

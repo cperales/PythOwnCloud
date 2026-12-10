@@ -342,3 +342,30 @@ class TestInterruptedUpload:
 
         assert client.get("/files/replaced.txt", headers=auth).content == b"new body"
         assert not list(config.settings.tus_upload_path.glob("tmp-*"))
+
+
+# ─── Storage root protection ───────────────────────────────────────────────────
+
+class TestStorageRootProtection:
+    @pytest.mark.parametrize("url", ["/dirs/", "/files/"])
+    def test_delete_root_is_refused(self, client, auth, url):
+        keep = Path(config.settings.storage_path) / "root-keep.txt"
+        keep.write_bytes(b"keep me")
+
+        resp = client.delete(url, headers=auth)
+
+        assert resp.status_code == 403
+        assert keep.read_bytes() == b"keep me"
+        keep.unlink()
+
+    @pytest.mark.parametrize("source,destination", [("", "elsewhere"), ("root-src.txt", ".")])
+    def test_move_involving_root_is_refused(self, client, auth, source, destination):
+        keep = Path(config.settings.storage_path) / "root-src.txt"
+        keep.write_bytes(b"keep me")
+
+        resp = client.post("/files/move", headers=auth,
+                           json={"source": source, "destination": destination})
+
+        assert resp.status_code == 403
+        assert keep.read_bytes() == b"keep me"
+        keep.unlink()

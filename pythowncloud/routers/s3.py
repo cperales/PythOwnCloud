@@ -280,7 +280,8 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
     logger.info("S3 PUT received [%02d:%02d:%02d]: key=%s, content-length=%s, content-sha256=%s",
                 now.hour, now.minute, now.second, key, request.headers.get("content-length"), content_sha256)
     try:
-        target = safe_path(key)
+        # Only a directory marker may name the root; a file upload must not replace it
+        target = safe_path(key, allow_root=key.endswith("/"))
 
         # Check if this is an empty directory (trailing slash)
         if key.endswith("/"):
@@ -412,8 +413,8 @@ async def _copy_object(dst_key: str, request: Request) -> Response:
     if src_key.startswith("storage/"):
         src_key = src_key[len("storage/"):]
 
-    src = safe_path(src_key)
-    dst = safe_path(dst_key)
+    src = safe_path(src_key, allow_root=False)
+    dst = safe_path(dst_key, allow_root=False)
 
     if not src.exists():
         return Response(
@@ -565,6 +566,14 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
     # Delete file
     try:
         target = safe_path(key)
+
+        # "", "." or "d/.." would otherwise rmtree the whole storage
+        if target == get_storage().resolve():
+            return Response(
+                content=build_error("InvalidArgument", "Cannot delete the bucket root", key),
+                status_code=400,
+                media_type="application/xml",
+            )
 
         if target.is_dir():
             # Delete directory recursively, with its thumbnails
@@ -865,7 +874,7 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
             part_files.append(part_file)
 
         # Concatenate parts to temp file with incremental SHA256
-        target = safe_path(key)
+        target = safe_path(key, allow_root=False)
         target.parent.mkdir(parents=True, exist_ok=True)
 
         temp_file = new_temp_path()

@@ -3,12 +3,15 @@ Tests for S3 single-object reads and deletes: GetObject (including Range),
 HeadObject, DeleteObject and their error paths.
 """
 
+import asyncio
 import os
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from pythowncloud.config import settings
+from pythowncloud.routers.s3 import delete_object
 from test_s3_uploads import S3_ACCESS_KEY, S3_SECRET_KEY, _sign
 
 
@@ -138,4 +141,25 @@ class TestDeleteObject:
         resp = client.delete("/storage/photos/pic.bin")
 
         assert resp.status_code in (401, 403)
+        assert (storage / "photos" / "pic.bin").read_bytes() == stored
+
+
+# ─── Storage root protection ───────────────────────────────────────────────────
+
+class TestDeleteRoot:
+    def test_empty_key_is_refused_and_keeps_storage(self, client, storage, stored):
+        resp = _request(client, "DELETE", "/storage/")
+
+        assert resp.status_code == 400
+        assert "<Code>InvalidArgument</Code>" in resp.text
+        assert (storage / "photos" / "pic.bin").read_bytes() == stored
+
+    @pytest.mark.parametrize("key", [".", "/", "./", "photos/.."])
+    def test_keys_resolving_to_root_are_refused(self, storage, stored, key):
+        # HTTP clients normalise "." and ".." in URLs, so call the handler with the raw key
+        request = Request({"type": "http", "method": "DELETE", "query_string": b"", "headers": []})
+
+        resp = asyncio.run(delete_object(key, request, _auth="test"))
+
+        assert resp.status_code == 400
         assert (storage / "photos" / "pic.bin").read_bytes() == stored

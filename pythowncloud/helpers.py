@@ -20,13 +20,19 @@ def get_storage() -> Path:
     return Path(settings.storage_path)
 
 
-def safe_path(user_path: str) -> Path:
-    """Resolve a user-provided path against STORAGE root, blocking traversal."""
-    storage = get_storage()
+def safe_path(user_path: str, *, allow_root: bool = True) -> Path:
+    """Resolve a user-provided path against STORAGE root, blocking traversal.
+
+    Pass allow_root=False wherever the target gets deleted, moved or overwritten:
+    "", ".", "/" and "dir/.." all resolve to the storage root itself.
+    """
+    storage = get_storage().resolve()
     cleaned = Path(user_path.lstrip("/"))
     full = (storage / cleaned).resolve()
-    if not str(full).startswith(str(storage.resolve())):
+    if not full.is_relative_to(storage):
         raise HTTPException(status_code=403, detail="Path traversal denied")
+    if not allow_root and full == storage:
+        raise HTTPException(status_code=403, detail="Operation on the storage root is not allowed")
     return full
 
 
