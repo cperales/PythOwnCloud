@@ -8,8 +8,11 @@ Removes abandoned uploads older than configured age:
 """
 
 import asyncio
+import errno
 import json
 import logging
+import os
+import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,10 +25,49 @@ _CLEANUP_INTERVAL_SECONDS = 3600
 
 
 def new_temp_path() -> Path:
-    """Return a unique temp path in .uploads, on the storage volume so os.replace() is atomic."""
+    """Return a unique temp path in the upload staging dir (.uploads by default).
+
+    The staging dir may live on a different filesystem from storage_path
+    (POC_TUS_UPLOAD_DIR), so completed uploads must go through
+    finalize_upload() rather than a bare os.replace().
+    """
     uploads_dir = settings.tus_upload_path
     uploads_dir.mkdir(parents=True, exist_ok=True)
     return uploads_dir / f"tmp-{uuid.uuid4().hex}"
+
+
+def finalize_upload(temp_file: Path, target: Path) -> None:
+    """Move a completed upload from the staging dir to its final location.
+
+    Same filesystem (the default): os.replace(), atomic.
+
+    Cross-device (POC_TUS_UPLOAD_DIR on different storage): os.replace()
+    fails with EXDEV, so fall back to copying into a temp file inside the
+    destination directory, fsync it, then os.replace() it into place — a
+    half-copied file never appears under its final name. The staging file
+    is removed afterwards. On any failure the staged copy is removed and
+    the exception propagates; callers clean up the staging file.
+    """
+    try:
+        os.replace(temp_file, target)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+
+    st = temp_file.stat()
+    staged = target.with_name(target.name + ".tmp-" + uuid.uuid4().hex)
+    try:
+        with open(temp_file, "rb") as src, open(staged, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        # Preserve the staging file's timestamps so DB metadata stays consistent
+        os.utime(staged, (st.st_atime, st.st_mtime))
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+    temp_file.unlink(missing_ok=True)
 
 
 def _cleanup_sync() -> None:

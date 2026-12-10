@@ -24,8 +24,8 @@ THUMBABLE_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 # ─── Module state ──────────────────────────────────────────────────────────
 
-STORAGE = Path(settings.storage_path)
-THUMBS_DIR = settings.thumbnails_path
+# NOTE: resolved from settings on every use (not frozen at import), so a
+# relocated thumbnails dir (POC_THUMBNAILS_DIR) or a test override takes effect.
 
 _semaphore: asyncio.Semaphore | None = None
 _thumb_exists_cache: TTLCache[str, bool] = TTLCache(
@@ -50,8 +50,8 @@ def _get_semaphore() -> asyncio.Semaphore:
 # ─── Path resolution ───────────────────────────────────────────────────────
 
 def thumb_path_for(rel_path: str) -> Path:
-    """Given 'photos/2026/sunset.jpg', return Path('.thumbnails/photos/2026/sunset.jpg.webp')."""
-    return THUMBS_DIR / (rel_path + ".webp")
+    """Given 'photos/2026/sunset.jpg', return Path('<thumbnails>/photos/2026/sunset.jpg.webp')."""
+    return settings.thumbnails_path / (rel_path + ".webp")
 
 
 def is_thumbable(extension: str | None) -> bool:
@@ -209,7 +209,7 @@ async def ensure_thumbnail(rel_path: str, extension: str) -> Path | None:
         return tp
 
     # Check source exists
-    source = STORAGE / rel_path
+    source = Path(settings.storage_path) / rel_path
     if not source.exists():
         _thumb_exists_cache[rel_path] = False
         return None

@@ -213,6 +213,8 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `POC_DATA_FOLDER` | Host directory to mount as storage | required |
 | `POC_STORAGE_PATH` | Storage path inside container | `/data` |
 | `POC_DB_PATH_DIR` | Directory for the SQLite database (separate from storage) | same as storage |
+| `POC_THUMBNAILS_DIR` | Directory for generated thumbnails (relocatable to faster storage) | `.thumbnails/` inside storage |
+| `POC_TUS_UPLOAD_DIR` | Directory for incomplete-upload staging (relocatable to faster storage) | `.uploads/` inside storage |
 | `POC_SESSION_TTL_DAYS` | Web UI session cookie lifetime | `7` |
 | `POC_THUMB_BURST_WINDOW_SECONDS` | Window for burst upload detection | `30` |
 | `POC_THUMB_BURST_THRESHOLD` | Uploads in window to trigger deferral | `5` |
@@ -233,6 +235,17 @@ On a Raspberry Pi you may want to keep the database on the SD card (faster rando
 POC_DATA_FOLDER=/mnt/external
 POC_DB_PATH_DIR=/home/pi/poc-db
 ```
+
+### Faster storage for write-heavy folders
+
+`.thumbnails/` (generated thumbnails) and `.uploads/` (staging area for incomplete uploads) see far more write activity than the files themselves. On systems with a second, faster disk (internal NVMe/SSD), you can move them out of the data drive:
+
+```env
+POC_THUMBNAILS_DIR=/cache/thumbnails
+POC_TUS_UPLOAD_DIR=/cache/uploads
+```
+
+Both are optional — when unset, the folders stay as hidden directories inside `POC_STORAGE_PATH` as before. The server creates them (including parent directories) at startup. Moving `.uploads` means in-flight uploads are staged on the new disk; completed files always land in `POC_STORAGE_PATH`. With `docker-compose.yml`, set `POC_CACHE_DIR` to the host folder and point the two variables at its `/cache` mount.
 
 ### Docker + Tailscale: real client IPs
 

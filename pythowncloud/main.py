@@ -69,8 +69,10 @@ async def lifespan(app: FastAPI):
         logger.info("Fresh database detected — triggering initial scan")
         asyncio.create_task(run_scan())
 
-    # Ensure upload directory exists
+    # Ensure upload staging and thumbnail directories exist
+    # (both may live on separate, faster storage via POC_TUS_UPLOAD_DIR / POC_THUMBNAILS_DIR)
     settings.tus_upload_path.mkdir(parents=True, exist_ok=True)
+    settings.thumbnails_path.mkdir(parents=True, exist_ok=True)
 
     # Schedule recurring cleanup of abandoned uploads as a background task
     cleanup_task = asyncio.create_task(periodic_upload_cleanup())
