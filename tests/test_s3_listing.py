@@ -1,5 +1,5 @@
 """
-Tests for S3 ListObjectsV2 against a real database: flat vs delimited listings,
+Tests for S3 ListObjects V1 and V2 against a real database: flat vs delimited listings,
 pagination, folders without an is_dir row, and clearing stale rows with DELETE.
 """
 
@@ -74,13 +74,43 @@ def _walk(client, **params):
     token = None
     while True:
         request = dict(params, continuation_token=token) if token else params
-        xml = _list(client, **request)
+        xml = _list(client, list_type="2", **request)
         pages.append(_keys(xml) + _prefixes(xml))
         match = re.search(r"<NextContinuationToken>([^<]+)<", xml)
         if not match:
             assert "<IsTruncated>false</IsTruncated>" in xml
             return pages
         token = match.group(1)
+
+
+@pytest.mark.parametrize("delimiter", ["", "/"])
+def test_v1_marker_walk(client, delimiter):
+    expected = sorted(k for k in KEYS if k.startswith("photos/"))
+    if delimiter:
+        expected = ["photos/2024/", "photos/2025/", "photos/a.jpg", "photos/b.jpg", "photos/c.jpg"]
+    marker = ""
+    seen = []
+    for _ in range(3):
+        xml = _list(client, prefix="photos/", delimiter=delimiter, max_keys="2", marker=marker)
+        assert "<NextContinuationToken>" not in xml
+        assert "<KeyCount>" not in xml
+        if marker:
+            assert f"<Marker>{marker}</Marker>" in xml
+        page = sorted(_keys(xml) + _prefixes(xml))
+        seen.extend(page)
+        if "<IsTruncated>false</IsTruncated>" in xml:
+            assert "<NextMarker>" not in xml
+            break
+        marker = page[-1]
+        assert f"<NextMarker>{marker}</NextMarker>" in xml
+    else:
+        pytest.fail("V1 listing did not finish")
+    assert seen == expected
+
+
+def test_v2_start_after_then_continuation(client):
+    pages = _walk(client, prefix="photos/", start_after="photos/a.jpg", max_keys="1")
+    assert pages == [["photos/b.jpg"], ["photos/c.jpg"]]
 
 
 class TestFlatListing:
