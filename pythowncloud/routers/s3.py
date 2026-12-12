@@ -3,7 +3,7 @@ S3-compatible API router — endpoints under /storage/ (single hardcoded bucket)
 
 Implements AWS Signature V4 auth and a subset of S3 operations:
 - Single-object: GET, PUT, HEAD, DELETE
-- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjectsV2
+- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjects (V1 and V2)
 - Multipart upload: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload
 """
 
@@ -234,7 +234,7 @@ async def head_bucket(_auth: str = Depends(verify_s3_auth)):
 
 @router.get("/storage")
 async def get_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
-    """GET /storage — ListObjectsV2 or GetBucketVersioning."""
+    """GET /storage — ListObjects V1/V2 or GetBucketVersioning."""
     # Handle ?versioning query (return empty/disabled versioning config)
     if "versioning" in request.query_params:
         return Response(
@@ -242,7 +242,7 @@ async def get_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
             '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>',
             media_type="application/xml",
         )
-    return await _list_objects_v2(request)
+    return await _list_objects(request)
 
 
 # ─── Single-Object Operations ──────────────────────────────────────────────
@@ -490,7 +490,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
         # Check if this is bucket listing (no key or empty key)
         if not key or key == "":
-            return await _list_objects_v2(request)
+            return await _list_objects(request)
 
         target = safe_path(key)
         if not target.exists():
@@ -1064,8 +1064,8 @@ def _continuation_token(key: str) -> str:
     return base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
 
 
-async def _list_objects_v2(request: Request) -> Response:
-    """GET /storage?list-type=2[&prefix=...&delimiter=...] — list objects."""
+async def _list_objects(request: Request) -> Response:
+    """List objects using a V1 marker or V2 continuation token."""
     try:
         raw_prefix = request.query_params.get("prefix", "")
         delimiter = request.query_params.get("delimiter", "")
@@ -1074,9 +1074,10 @@ async def _list_objects_v2(request: Request) -> Response:
         # Separate raw prefix (for XML response) from normalized prefix (for DB queries)
         prefix_for_db = raw_prefix.lstrip("/").rstrip("/")
 
-        # Decode keyset cursor from continuation-token query param
-        continuation_tok = request.query_params.get("continuation-token", "")
-        after_key = ""
+        v2 = request.query_params.get("list-type") == "2"
+        marker = request.query_params.get("marker", "")
+        after_key = request.query_params.get("start-after", "") if v2 else marker
+        continuation_tok = request.query_params.get("continuation-token") if v2 else None
         if continuation_tok:
             try:
                 after_key = base64.urlsafe_b64decode(
@@ -1099,11 +1100,7 @@ async def _list_objects_v2(request: Request) -> Response:
             if is_truncated:
                 objects = objects[:max_keys]
 
-            # Compute next continuation token: base64-encode the last object's path
-            next_token: str | None = None
-            if is_truncated and objects:
-                next_token = _continuation_token(objects[-1]["path"])
-
+            last_key = objects[-1]["path"] if is_truncated and objects else None
             key_count = len(objects)
             common_prefixes = []
         else:
@@ -1121,7 +1118,7 @@ async def _list_objects_v2(request: Request) -> Response:
             page = keys[:max_keys]
             is_truncated = bool(page) and len(keys) > max_keys
 
-            next_token = _continuation_token(page[-1]) if is_truncated else None
+            last_key = page[-1] if is_truncated else None
             objects = [objects_by_key[key] for key in page if key in objects_by_key]
             common_prefixes = [key for key in page if key not in objects_by_key]
             key_count = len(page)
@@ -1137,13 +1134,15 @@ async def _list_objects_v2(request: Request) -> Response:
                 key_count=key_count,
                 max_keys=max_keys,
                 is_truncated=is_truncated,
-                next_continuation_token=next_token,
+                next_continuation_token=_continuation_token(last_key) if v2 and last_key else None,
+                marker=None if v2 else marker,
+                next_marker=None if v2 else last_key,
             ),
             media_type="application/xml",
             status_code=200,
         )
     except Exception as e:
-        logger.error("ListObjectsV2 error: %s", e, exc_info=True)
+        logger.error("ListObjects error: %s", e, exc_info=True)
         return Response(
             content=build_error("InternalError", "Failed to list objects"),
             media_type="application/xml",

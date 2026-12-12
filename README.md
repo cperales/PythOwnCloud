@@ -169,7 +169,7 @@ curl -X POST -H "X-API-Key: $KEY" http://localhost:8000/api/scan
 AWS S3-compatible API at `/storage/` for programmatic access and rclone integration. Supports:
 
 - Single-object operations: GET, PUT, HEAD, DELETE
-- Bucket operations: ListBuckets, CreateBucket (idempotent), HeadBucket, ListObjectsV2
+- Bucket operations: ListBuckets, CreateBucket (idempotent), HeadBucket, ListObjects (V1 and V2)
 - Multipart uploads: InitiateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts
 - Streaming uploads with MD5 validation
 - Atomic directory creation (trailing-slash PUT)

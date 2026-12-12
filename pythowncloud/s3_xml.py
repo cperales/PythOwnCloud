@@ -47,9 +47,11 @@ def build_list_objects_v2(
     max_keys: int = 1000,
     is_truncated: bool = False,
     next_continuation_token: Optional[str] = None,
+    marker: Optional[str] = None,
+    next_marker: Optional[str] = None,
 ) -> str:
     """
-    Build ListObjectsV2 XML response.
+    Build a ListObjects response (V1 when marker is supplied, otherwise V2).
 
     Args:
         bucket: Bucket name
@@ -61,6 +63,8 @@ def build_list_objects_v2(
         max_keys: Max keys parameter (default 1000)
         is_truncated: Whether more results are available
         next_continuation_token: Base64-encoded cursor for next page (if truncated)
+        marker: V1 request marker, empty on the first page and None for V2
+        next_marker: Last key or common prefix of a truncated V1 page
     """
     root = ET.Element("ListBucketResult")
     root.set("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
@@ -69,7 +73,12 @@ def build_list_objects_v2(
     ET.SubElement(root, "Prefix").text = prefix if prefix else ""
     if delimiter:
         ET.SubElement(root, "Delimiter").text = delimiter
-    ET.SubElement(root, "KeyCount").text = str(key_count)
+    if marker is None:
+        ET.SubElement(root, "KeyCount").text = str(key_count)
+    else:
+        ET.SubElement(root, "Marker").text = marker
+        if is_truncated and next_marker:
+            ET.SubElement(root, "NextMarker").text = next_marker
     ET.SubElement(root, "MaxKeys").text = str(max_keys)
     ET.SubElement(root, "IsTruncated").text = "true" if is_truncated else "false"
 
