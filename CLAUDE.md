@@ -61,7 +61,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 **Key modules**:
 - `thumbnails.py` — ffmpeg-based WebP thumbnail generation with burst detection (defers during bulk uploads to avoid Pi 3 resource contention)
-- `scanner.py` — walks filesystem, computes SHA256+MD5 checksums, reconciles with DB
+- `scanner.py` — walks filesystem, computes SHA256+MD5 checksums, reconciles with DB. Three stages joined by bounded queues: walk → `scan_hash_workers` metadata workers → `thumb_max_concurrent` thumbnail workers. Workers log and count a failing item instead of dying, since a dead worker would block the walk on a full queue. `GET /api/scan` (`routers/search.py`) returns the running flag and the last scan's summary.
 - `uploads.py` — `new_temp_path()` staging for all PUT uploads, `finalize_upload()` / `finalize_upload_async()` cross-device-safe completion, and cleanup for abandoned S3 multipart uploads and orphaned staged copies
 - `cache.py` — TTLCache (30s) for directory listings, invalidated on mutations
 - `helpers.py` — path safety (prevents directory traversal), checksums, breadcrumbs
@@ -80,7 +80,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"                       
 
 ## Testing
 
-Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`, `test_cache_dirs.py` (relocated thumbnails/uploads dirs incl. simulated EXDEV, a non-blocking cross-device copy, orphaned staged copies, directory deletes with thumbnails), `test_download_disconnect.py` (downloads stop when the client hangs up, including one test against a real uvicorn).
+Tests use FastAPI's `TestClient` with session-scoped fixtures that override `config.settings` to point at temp directories. No running server or Docker needed. Test files: `test_api.py` (REST), `test_phase2.py` (sessions/login), `test_webdav.py` (WebDAV), `test_s3_*.py` (S3 auth, buckets, listing, objects, uploads), `test_browse_ui.py` and `test_favicon.py` (Web UI), `test_logging.py`, `test_uploads_cleanup.py`, `test_cache_dirs.py` (relocated thumbnails/uploads dirs incl. simulated EXDEV, a non-blocking cross-device copy, orphaned staged copies, directory deletes with thumbnails), `test_download_disconnect.py` (downloads stop when the client hangs up, including one test against a real uvicorn), `test_scanner.py` (scan reconciliation, parallel thumbnail limit, bounded queues, error handling, `GET /api/scan`).
 
 ## Deployment
 
