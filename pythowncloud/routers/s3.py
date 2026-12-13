@@ -1074,9 +1074,14 @@ async def _list_objects_v2(request: Request) -> Response:
         # Separate raw prefix (for XML response) from normalized prefix (for DB queries)
         prefix_for_db = raw_prefix.lstrip("/").rstrip("/")
 
+        # ListObjects V1 (no list-type=2) pages with ?marker=<last key> instead of a
+        # continuation token. Ignoring it returns page one forever (an endless client loop).
+        is_v1 = request.query_params.get("list-type") != "2"
+        marker = request.query_params.get("marker", "") if is_v1 else ""
+
         # Decode keyset cursor from continuation-token query param
         continuation_tok = request.query_params.get("continuation-token", "")
-        after_key = ""
+        after_key = marker
         if continuation_tok:
             try:
                 after_key = base64.urlsafe_b64decode(
@@ -1100,9 +1105,8 @@ async def _list_objects_v2(request: Request) -> Response:
                 objects = objects[:max_keys]
 
             # Compute next continuation token: base64-encode the last object's path
-            next_token: str | None = None
-            if is_truncated and objects:
-                next_token = _continuation_token(objects[-1]["path"])
+            next_key = objects[-1]["path"] if is_truncated and objects else None
+            next_token = _continuation_token(next_key) if next_key else None
 
             key_count = len(objects)
             common_prefixes = []
@@ -1121,7 +1125,8 @@ async def _list_objects_v2(request: Request) -> Response:
             page = keys[:max_keys]
             is_truncated = bool(page) and len(keys) > max_keys
 
-            next_token = _continuation_token(page[-1]) if is_truncated else None
+            next_key = page[-1] if is_truncated else None
+            next_token = _continuation_token(next_key) if next_key else None
             objects = [objects_by_key[key] for key in page if key in objects_by_key]
             common_prefixes = [key for key in page if key not in objects_by_key]
             key_count = len(page)
@@ -1138,6 +1143,8 @@ async def _list_objects_v2(request: Request) -> Response:
                 max_keys=max_keys,
                 is_truncated=is_truncated,
                 next_continuation_token=next_token,
+                v1_marker=marker if is_v1 else None,
+                next_marker=next_key if is_v1 and is_truncated else None,
             ),
             media_type="application/xml",
             status_code=200,
