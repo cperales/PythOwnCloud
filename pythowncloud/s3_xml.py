@@ -47,9 +47,11 @@ def build_list_objects_v2(
     max_keys: int = 1000,
     is_truncated: bool = False,
     next_continuation_token: Optional[str] = None,
+    v1_marker: Optional[str] = None,
+    next_marker: Optional[str] = None,
 ) -> str:
     """
-    Build ListObjectsV2 XML response.
+    Build ListObjectsV2 XML response (plus V1 Marker/NextMarker for V1 requests).
 
     Args:
         bucket: Bucket name
@@ -61,6 +63,8 @@ def build_list_objects_v2(
         max_keys: Max keys parameter (default 1000)
         is_truncated: Whether more results are available
         next_continuation_token: Base64-encoded cursor for next page (if truncated)
+        v1_marker: The request's marker, echoed for ListObjects V1 (None for V2)
+        next_marker: Last key of a truncated V1 page, where the next page starts
     """
     root = ET.Element("ListBucketResult")
     root.set("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
@@ -76,6 +80,10 @@ def build_list_objects_v2(
     # NextContinuationToken: S3Drive (and AWS SDK) require this to advance pagination
     if is_truncated and next_continuation_token:
         ET.SubElement(root, "NextContinuationToken").text = next_continuation_token
+    if v1_marker is not None:
+        ET.SubElement(root, "Marker").text = v1_marker
+    if is_truncated and next_marker:
+        ET.SubElement(root, "NextMarker").text = next_marker
 
     # Contents: individual files
     for obj in objects:
