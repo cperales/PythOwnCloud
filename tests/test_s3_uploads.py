@@ -44,8 +44,8 @@ def client(storage):
     return TestClient(main.app)
 
 
-def _sign(method: str, path: str, params=()):
-    """Sign an S3 request (SigV4, UNSIGNED-PAYLOAD). Returns (url, headers)."""
+def _sign(method: str, path: str, params=(), payload_hash: str = "UNSIGNED-PAYLOAD"):
+    """Sign an S3 request (SigV4, UNSIGNED-PAYLOAD by default). Returns (url, headers)."""
     now = datetime.now(timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = amz_date[:8]
@@ -58,7 +58,7 @@ def _sign(method: str, path: str, params=()):
     canonical_request = (
         f"{method}\n{path}\n{query}\n"
         f"host:testserver\nx-amz-date:{amz_date}\n\n"
-        f"host;x-amz-date\nUNSIGNED-PAYLOAD"
+        f"host;x-amz-date\n{payload_hash}"
     )
     string_to_sign = (
         f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
@@ -76,7 +76,7 @@ def _sign(method: str, path: str, params=()):
             f"SignedHeaders=host;x-amz-date, Signature={signature}"
         ),
         "x-amz-date": amz_date,
-        "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        "x-amz-content-sha256": payload_hash,
     }
     return (f"{path}?{query}" if query else path), headers
 
@@ -522,3 +522,224 @@ class TestVerifyPayload:
         req = self._request({"x-amz-content-sha256": "a" * 64})
         error = s3._verify_payload(req, 0, None, "", "k")
         assert error is not None and error[0] == "InternalError"
+
+
+# ─── aws-chunked bodies (issue #46) ────────────────────────────────────────────
+
+from pythowncloud.s3_chunked import AwsChunkedDecoder, ChunkedBodyError  # noqa: E402
+
+UNSIGNED_TRAILER = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+SIGNED = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+
+
+def _crc32_b64(data: bytes) -> str:
+    import zlib
+    return base64.b64encode(zlib.crc32(data).to_bytes(4, "big")).decode()
+
+
+def _sha256_b64(data: bytes) -> str:
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def _frame(data: bytes, chunk_size: int = 64 * 1024, trailers=(), signed: bool = False) -> bytes:
+    """Frame data as an aws-chunked body, the way the AWS SDKs send it."""
+    sig = ";chunk-signature=" + "0" * 64 if signed else ""
+    out = bytearray()
+    for start in range(0, len(data), chunk_size):
+        chunk = data[start:start + chunk_size]
+        out += f"{len(chunk):x}{sig}\r\n".encode() + chunk + b"\r\n"
+    out += f"0{sig}\r\n".encode()
+    for name, value in trailers:
+        out += f"{name}:{value}\r\n".encode()
+    return bytes(out + b"\r\n")
+
+
+def _put_chunked(client, path, data, *, payload_hash=UNSIGNED_TRAILER, trailers=(),
+                 params=(), decoded_length=None, body=None, extra_headers=None, chunk_size=64 * 1024):
+    url, headers = _sign("PUT", path, params, payload_hash=payload_hash)
+    headers["Content-Encoding"] = "aws-chunked"
+    headers["x-amz-decoded-content-length"] = str(len(data) if decoded_length is None else decoded_length)
+    if trailers:
+        headers["x-amz-trailer"] = ",".join(name for name, _ in trailers)
+    headers.update(extra_headers or {})
+    if body is None:
+        body = _frame(data, chunk_size, trailers, signed=payload_hash.startswith("STREAMING-AWS4-HMAC"))
+    return client.put(url, content=body, headers=headers)
+
+
+def _decode(pieces, announced=frozenset()):
+    async def stream():
+        for piece in pieces:
+            yield piece
+
+    async def run():
+        decoder = AwsChunkedDecoder(stream(), announced=frozenset(announced))
+        data = b"".join([chunk async for chunk in decoder.chunks()])
+        return data, decoder
+
+    return asyncio.run(run())
+
+
+class TestAwsChunkedDecoder:
+    def test_decodes_whole_and_byte_by_byte(self):
+        data = os.urandom(200_000)
+        framed = _frame(data, 65536, [("x-amz-checksum-crc32", _crc32_b64(data))])
+        for pieces in ([framed], [framed[i:i + 1] for i in range(len(framed))]):
+            decoded, decoder = _decode(pieces, {"x-amz-checksum-crc32"})
+            assert decoded == data
+            assert decoder.raw_size == len(framed)
+            assert decoder.decoded_size == len(data)
+            assert decoder.trailers == {"x-amz-checksum-crc32": _crc32_b64(data)}
+            assert decoder.checksum_error(None) is None
+
+    def test_strips_chunk_signatures(self):
+        data = b"hello world" * 1000
+        decoded, decoder = _decode([_frame(data, 4096, signed=True)])
+        assert decoded == data and decoder.trailers == {}
+
+    def test_accepts_body_without_final_blank_line(self):
+        decoded, decoder = _decode([b"2\r\nb\n\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n"])
+        assert decoded == b"b\n"
+        assert "x-amz-checksum-crc64nvme" in decoder.trailers
+
+    def test_empty_body(self):
+        decoded, decoder = _decode([b"0\r\n\r\n"])
+        assert decoded == b"" and decoder.decoded_size == 0
+
+    @pytest.mark.parametrize("framed", [
+        b"",
+        b"5\r\nabc",
+        b"5\r\nabcde\r\n",
+        b"5\r\nabcde\r\n0\r\nx-amz-checksum-crc32:AAAA",
+    ])
+    def test_truncated_body_is_incomplete(self, framed):
+        with pytest.raises(ChunkedBodyError) as e:
+            _decode([framed])
+        assert e.value.code == "IncompleteBody"
+
+    @pytest.mark.parametrize("framed", [
+        b"zz\r\nab\r\n0\r\n\r\n",                       # not hex
+        b"2\r\nabXX0\r\n\r\n",                           # no CRLF after the data
+        b"0\r\nno-colon\r\n\r\n",                        # malformed trailer
+        b"0\r\n\r\nextra",                               # bytes after the end
+        b"1" * (16 * 1024),                              # size line too long
+        b"0\r\n" + b"x-a:" + b"b" * (20 * 1024) + b"\r\n\r\n",  # trailer line too long
+    ])
+    def test_malformed_body_is_invalid_request(self, framed):
+        with pytest.raises(ChunkedBodyError) as e:
+            _decode([framed])
+        assert e.value.code == "InvalidRequest"
+
+    def test_announced_trailer_missing(self):
+        _, decoder = _decode([_frame(b"abc")], {"x-amz-checksum-crc32"})
+        assert decoder.checksum_error(None)[0] == "InvalidRequest"
+
+    def test_unannounced_checksum_trailer(self):
+        _, decoder = _decode([_frame(b"abc", trailers=[("x-amz-checksum-crc32", _crc32_b64(b"abc"))])])
+        assert decoder.checksum_error(None)[0] == "InvalidRequest"
+
+    def test_sha1_trailer(self):
+        data = b"some data"
+        good = base64.b64encode(hashlib.sha1(data).digest()).decode()
+        _, decoder = _decode([_frame(data, trailers=[("x-amz-checksum-sha1", good)])], {"x-amz-checksum-sha1"})
+        assert decoder.checksum_error(None) is None
+        _, decoder = _decode([_frame(data + b"!", trailers=[("x-amz-checksum-sha1", good)])], {"x-amz-checksum-sha1"})
+        assert decoder.checksum_error(None)[0] == "BadDigest"
+
+
+class TestAwsChunkedUploads:
+    def test_put_with_crc32_trailer_stores_payload(self, client, storage):
+        data = os.urandom(300_000)
+        resp = _put_chunked(client, "/storage/chunked/crc32.bin", data,
+                            trailers=[("x-amz-checksum-crc32", _crc32_b64(data))])
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["ETag"] == f'"{hashlib.md5(data).hexdigest()}"'
+        assert (storage / "chunked" / "crc32.bin").read_bytes() == data
+
+    def test_put_small_file_like_aws_cli(self, client, storage):
+        """The issue's case: 2 bytes with a crc64nvme trailer (accepted unchecked)."""
+        resp = _put_chunked(client, "/storage/chunked/b.txt", b"b\n",
+                            trailers=[("x-amz-checksum-crc64nvme", "1oqnuAfhqvo=")])
+        assert resp.status_code == 200, resp.text
+        assert (storage / "chunked" / "b.txt").read_bytes() == b"b\n"
+
+    def test_put_with_sha256_trailer(self, client, storage):
+        data = os.urandom(5000)
+        resp = _put_chunked(client, "/storage/chunked/sha.bin", data,
+                            trailers=[("x-amz-checksum-sha256", _sha256_b64(data))])
+        assert resp.status_code == 200, resp.text
+        assert (storage / "chunked" / "sha.bin").read_bytes() == data
+
+    def test_signed_chunks_are_stripped(self, client, storage):
+        data = os.urandom(150_000)
+        resp = _put_chunked(client, "/storage/chunked/signed.bin", data, payload_hash=SIGNED)
+        assert resp.status_code == 200, resp.text
+        assert (storage / "chunked" / "signed.bin").read_bytes() == data
+
+    def test_wrong_decoded_length_is_incomplete_body(self, client, storage):
+        resp = _put_chunked(client, "/storage/chunked/short.bin", b"abc", decoded_length=4)
+        assert resp.status_code == 400
+        assert "<Code>IncompleteBody</Code>" in resp.text
+        assert not (storage / "chunked" / "short.bin").exists()
+
+    @pytest.mark.parametrize("name, value", [
+        ("x-amz-checksum-crc32", _crc32_b64(b"other")),
+        ("x-amz-checksum-sha256", _sha256_b64(b"other")),
+    ])
+    def test_bad_trailer_checksum_is_bad_digest(self, client, storage, name, value):
+        resp = _put_chunked(client, "/storage/chunked/bad.bin", b"payload", trailers=[(name, value)])
+        assert resp.status_code == 400
+        assert "<Code>BadDigest</Code>" in resp.text
+        assert not (storage / "chunked" / "bad.bin").exists()
+
+    def test_truncated_framing_is_incomplete_body(self, client, storage):
+        resp = _put_chunked(client, "/storage/chunked/trunc.bin", b"abcde", body=b"5\r\nabcde\r\n")
+        assert resp.status_code == 400
+        assert "<Code>IncompleteBody</Code>" in resp.text
+        assert not (storage / "chunked" / "trunc.bin").exists()
+
+    def test_content_md5_covers_decoded_bytes(self, client, storage):
+        data = b"md5 me"
+        good = base64.b64encode(hashlib.md5(data).digest()).decode()
+        resp = _put_chunked(client, "/storage/chunked/md5.bin", data, extra_headers={"Content-MD5": good})
+        assert resp.status_code == 200, resp.text
+        bad = base64.b64encode(hashlib.md5(b"x").digest()).decode()
+        resp = _put_chunked(client, "/storage/chunked/md5-bad.bin", data, extra_headers={"Content-MD5": bad})
+        assert resp.status_code == 400 and "<Code>BadDigest</Code>" in resp.text
+
+    def test_unsupported_streaming_variant_is_501(self, client, storage):
+        resp = _put_chunked(client, "/storage/chunked/ecdsa.bin", b"abc",
+                            payload_hash="STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD")
+        assert resp.status_code == 501
+        assert "<Code>NotImplemented</Code>" in resp.text
+        assert not (storage / "chunked" / "ecdsa.bin").exists()
+
+    def test_multipart_with_chunked_parts(self, client, storage):
+        key = "chunked/mp.bin"
+        bodies = [os.urandom(700_000), os.urandom(12_345)]
+        upload_id = _initiate(client, key)
+        etags = {}
+        for n, data in enumerate(bodies, start=1):
+            resp = _put_chunked(
+                client, f"/storage/{key}", data,
+                trailers=[("x-amz-checksum-sha256", _sha256_b64(data))],
+                params=[("partNumber", str(n)), ("uploadId", upload_id)],
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.headers["ETag"] == f'"{hashlib.md5(data).hexdigest()}"'
+            etags[n] = resp.headers["ETag"]
+
+        resp = _post(client, f"/storage/{key}", [("uploadId", upload_id)], _complete_xml(etags))
+        assert resp.status_code == 200, resp.text
+        assert (storage / key).read_bytes() == b"".join(bodies)
+
+    def test_part_with_bad_trailer_is_not_kept(self, client, storage):
+        key = "chunked/mp-bad.bin"
+        upload_id = _initiate(client, key)
+        resp = _put_chunked(
+            client, f"/storage/{key}", b"part data",
+            trailers=[("x-amz-checksum-crc32", _crc32_b64(b"other"))],
+            params=[("partNumber", "1"), ("uploadId", upload_id)],
+        )
+        assert resp.status_code == 400 and "<Code>BadDigest</Code>" in resp.text
+        assert not (storage / ".uploads" / f"{upload_id}.part.1").exists()
