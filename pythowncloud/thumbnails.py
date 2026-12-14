@@ -62,8 +62,14 @@ def is_thumbable(extension: str | None) -> bool:
 
 # ─── ffmpeg execution ──────────────────────────────────────────────────────
 
-async def _run_ffmpeg(args: list[str]) -> bool:
-    """Run ffmpeg with semaphore-limited concurrency. Returns True on success."""
+async def _ffmpeg(args: list[str]) -> int | None:
+    """Run ffmpeg with semaphore-limited concurrency.
+
+    Returns ffmpeg's exit code, or None if it timed out. ffmpeg gets
+    settings.thumb_ffmpeg_timeout_seconds to finish: a process that runs
+    longer (a broken or unusual file) is killed and reaped, so it can't hold
+    a semaphore slot for good.
+    """
     sem = _get_semaphore()
     async with sem:
         proc = await asyncio.create_subprocess_exec(
@@ -72,7 +78,19 @@ async def _run_ffmpeg(args: list[str]) -> bool:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
+        try:
+            _, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=settings.thumb_ffmpeg_timeout_seconds
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning(
+                "ffmpeg timed out after %ss, killed: %s",
+                settings.thumb_ffmpeg_timeout_seconds,
+                args[-1],
+            )
+            return None
         if proc.returncode != 0:
             stderr_text = stderr.decode(errors="replace")
             logger.debug("ffmpeg full stderr for %s:\n%s", args[-1], stderr_text)
@@ -81,62 +99,75 @@ async def _run_ffmpeg(args: list[str]) -> bool:
                 proc.returncode,
                 stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "(no output)",
             )
-            return False
-        return True
+        return proc.returncode
+
+
+async def _run_ffmpeg(args: list[str]) -> bool:
+    """Run ffmpeg (see _ffmpeg). Returns True on success."""
+    return await _ffmpeg(args) == 0
+
+
+def _output_args(dest: Path) -> list[str]:
+    """Scale, encode and write options shared by every strategy."""
+    return [
+        "-vf",
+        f"scale={settings.thumb_width}:-1:flags=lanczos",
+        "-quality",
+        str(settings.thumb_quality),
+        "-y",
+        str(dest),
+    ]
+
+
+def _build_args(source: Path, dest: Path, ext: str, seek: bool = True) -> list[str] | None:
+    """ffmpeg arguments for one thumbnail, or None if the extension isn't supported.
+
+    "-threads 1" goes before "-i" so it limits the decoder: a thumbnail decodes
+    one frame, and every decoder thread allocates its own frames (memory that a
+    600 MB container on a Pi can't spare). For video, "-ss" also goes before
+    "-i" (input seek), so ffmpeg jumps near second 1 instead of decoding
+    everything up to it. seek=False drops it, for clips shorter than that.
+    """
+    decode = ["-threads", "1"]
+    if ext in IMAGE_EXTENSIONS:
+        return [*decode, "-i", str(source), *_output_args(dest)]
+    if ext in VIDEO_EXTENSIONS:
+        position = ["-ss", "00:00:01"] if seek else []
+        return [*decode, *position, "-i", str(source), "-frames:v", "1", *_output_args(dest)]
+    if ext in AUDIO_EXTENSIONS:
+        # Best-effort: extract embedded cover art
+        return [*decode, "-i", str(source), "-an", *_output_args(dest)]
+    return None
+
+
+def _has_output(dest: Path) -> bool:
+    try:
+        return dest.stat().st_size > 0
+    except OSError:
+        return False
 
 
 async def generate_thumbnail(
     source: Path, dest: Path, extension: str
 ) -> bool:
     """Generate a WebP thumbnail. Dispatches to image/video/audio strategy."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
     ext = extension.lower()
-    w = settings.thumb_width
-    q = settings.thumb_quality
-
-    if ext in IMAGE_EXTENSIONS:
-        args = [
-            "-i",
-            str(source),
-            "-vf",
-            f"scale={w}:-1:flags=lanczos",
-            "-quality",
-            str(q),
-            "-y",
-            str(dest),
-        ]
-    elif ext in VIDEO_EXTENSIONS:
-        args = [
-            "-i",
-            str(source),
-            "-ss",
-            "00:00:01",
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale={w}:-1:flags=lanczos",
-            "-quality",
-            str(q),
-            "-y",
-            str(dest),
-        ]
-    elif ext in AUDIO_EXTENSIONS:
-        # Best-effort: extract embedded cover art
-        args = [
-            "-i",
-            str(source),
-            "-an",
-            "-vf",
-            f"scale={w}:-1:flags=lanczos",
-            "-quality",
-            str(q),
-            "-y",
-            str(dest),
-        ]
-    else:
+    args = _build_args(source, dest, ext)
+    if args is None:
         return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
 
-    return await _run_ffmpeg(args)
+    rc = await _ffmpeg(args)
+    if rc == 0 and _has_output(dest):
+        return True
+    if ext in VIDEO_EXTENSIONS and rc is not None:
+        # Seeking past the end of a clip shorter than 1 s yields no frame
+        # (ffmpeg fails and leaves an empty file): take the first frame instead.
+        # Not after a timeout: that file would most likely time out again.
+        if await _run_ffmpeg(_build_args(source, dest, ext, seek=False)) and _has_output(dest):
+            return True
+    dest.unlink(missing_ok=True)
+    return False
 
 
 # ─── Burst detection ───────────────────────────────────────────────────────
