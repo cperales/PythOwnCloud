@@ -8,7 +8,7 @@ import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Awaitable, Callable, Iterator
 
 from pythowncloud.domain.exceptions import InvalidPath
 from pythowncloud.domain.repositories import BlobStat
@@ -18,6 +18,10 @@ from pythowncloud.infrastructure.repositories.local_staging import (
 )
 
 logger = logging.getLogger(__name__)
+
+# An S3 delete prunes folders that became empty (issue #47), so a folder made
+# for a write can be gone before the write lands in it: make it again and retry.
+_PARENT_TRIES = 3
 
 
 def _stat_of(path: Path) -> BlobStat:
@@ -117,18 +121,27 @@ class LocalDiskBlobStore:
     async def make_folder(self, path: str, parents: bool) -> None:
         self.resolve(path).mkdir(parents=parents, exist_ok=True)
 
+    async def remove_folder_if_empty(
+        self, path: str, disposable: Callable[[str], bool]
+    ) -> list[str] | None:
+        try:
+            full = self.resolve(path)
+        except InvalidPath:
+            return None
+        if full != self._root().resolve() / path:
+            return None  # a link: removing would hit its target
+        return await asyncio.to_thread(_remove_folder_if_empty, full, disposable)
+
     async def move(self, source: str, dest: str) -> None:
         src, dst = self.resolve(source), self.resolve(dest)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(shutil.move, str(src), str(dst))
+        await _into_parent(dst, src, lambda: asyncio.to_thread(shutil.move, str(src), str(dst)))
 
     async def copy(self, source: str, dest: str) -> None:
         src, dst = self.resolve(source), self.resolve(dest)
-        dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
-            await asyncio.to_thread(shutil.copytree, src, dst)
+            await _into_parent(dst, src, lambda: asyncio.to_thread(shutil.copytree, src, dst))
         else:
-            await asyncio.to_thread(_copy_file_replacing, src, dst)
+            await _into_parent(dst, src, lambda: asyncio.to_thread(_copy_file_replacing, src, dst))
 
     async def same(self, a: str, b: str) -> bool:
         try:
@@ -146,9 +159,45 @@ class LocalDiskBlobStore:
     async def put(self, staged: LocalStagedFile, path: str) -> None:
         full = self.resolve(path)
         await asyncio.to_thread(staged.close)
-        full.parent.mkdir(parents=True, exist_ok=True)
         # Atomic on the same filesystem, a staged copy when staging is elsewhere
-        await finalize_upload_async(staged.path, full)
+        await _into_parent(full, staged.path, lambda: finalize_upload_async(staged.path, full))
+
+
+async def _into_parent(target: Path, source: Path, write: Callable[[], Awaitable[object]]) -> None:
+    """Create target's parent folders and run write. When the parent is removed
+    in between (an S3 delete pruning empty folders), make it again and retry."""
+    for attempt in range(_PARENT_TRIES):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await write()
+            return
+        except FileNotFoundError:
+            if attempt == _PARENT_TRIES - 1 or target.parent.exists() or not source.exists():
+                raise
+
+
+def _remove_folder_if_empty(full: Path, disposable: Callable[[str], bool]) -> list[str] | None:
+    """rmdir full if it holds only disposable files, deleting them first."""
+    junk: list[str] = []
+    try:
+        with os.scandir(full) as scan:
+            for entry in scan:
+                if not (disposable(entry.name) and entry.is_file(follow_symlinks=False)):
+                    return None
+                junk.append(entry.name)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None  # not a folder, unreadable
+    try:
+        for name in junk:
+            (full / name).unlink(missing_ok=True)
+        os.rmdir(full)
+    except FileNotFoundError:
+        pass  # removed by someone else meanwhile
+    except OSError:
+        return None  # something arrived meanwhile: it wins
+    return junk
 
 
 def _copy_file_replacing(src: Path, dst: Path) -> None:

@@ -338,7 +338,8 @@ async def _delete_objects(request: Request, storage: StorageService) -> Response
     """POST ?delete — delete up to 1000 keys listed in a <Delete> body.
 
     Each key is deleted like DeleteObject: a missing key is reported as
-    deleted (as S3 does), and a folder key removes the folder.
+    deleted (as S3 does), and a folder key removes the folder. Then the
+    folders left empty are removed, once for the whole request.
     """
     body = bytearray()
     async for chunk in request.stream():
@@ -375,6 +376,8 @@ async def _delete_objects(request: Request, storage: StorageService) -> Response
             errors.append((key, "InternalError", "Failed to delete the object"))
         else:
             deleted.append(key)
+    # S3 has no folders: those left empty go too
+    await storage.prune_empty_parents(deleted)
 
     logger.info("S3 DeleteObjects: %d deleted, %d errors", len(deleted), len(errors))
     return Response(
@@ -674,9 +677,11 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
         return await _abort_multipart(upload_id, get_multipart_service(request))
 
     # Delete a file, or a folder with everything in it. S3 returns 204 even when
-    # nothing is there, and a stale index row goes too.
+    # nothing is there, and a stale index row goes too. S3 has no folders, so
+    # the folders above it that are left empty go as well (issue #47).
+    storage = _storage_service(request)
     try:
-        await _storage_service(request).delete(key, missing_ok=True)
+        await storage.delete(key, missing_ok=True)
     except RootNotAllowed:
         return Response(
             content=build_error("InvalidArgument", "Cannot delete the bucket root", key),
@@ -688,6 +693,7 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
     except Exception as e:
         logger.error("S3 DELETE error: %s", e, exc_info=True)
         return Response(status_code=500)
+    await storage.prune_empty_parents([key])
     return Response(status_code=204)
 
 

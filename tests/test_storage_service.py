@@ -96,6 +96,133 @@ class TestDelete:
         assert len(svc.blobs.files) == 3
 
 
+class TestPruneEmptyParents:
+    """S3 deletes (issue #47): folders left empty go, walking up to the first one still used."""
+
+    def _tree(self, svc, *files):
+        for path in files:
+            svc.blobs.add_file(path, modified_at=T0, content=b"x")
+            svc.index.put(StoredFile(path=path, name=path.rsplit("/", 1)[-1], size=1, modified_at=T0))
+            folder = path.rsplit("/", 1)[0] if "/" in path else ""
+            while folder:
+                svc.blobs.add_folder(folder, modified_at=T0)
+                svc.index.put(Folder(path=folder, name=folder.rsplit("/", 1)[-1], modified_at=T0))
+                folder = folder.rsplit("/", 1)[0] if "/" in folder else ""
+
+    def test_last_file_removes_every_empty_parent(self, svc):
+        self._tree(svc, "a/b/c/f.txt")
+        run(svc.delete("a/b/c/f.txt"))
+        svc.events.events.clear()
+
+        run(svc.prune_empty_parents(["a/b/c/f.txt"]))
+
+        assert not any(p.startswith("a") for p in (*svc.blobs.files, *svc.blobs.folders))
+        assert not any(p.startswith("a") for p in svc.index.entries)
+        assert svc.events.events == [
+            EntryDeleted("a/b/c", is_dir=True),
+            EntryDeleted("a/b", is_dir=True),
+            EntryDeleted("a", is_dir=True),
+        ]
+
+    def test_stops_at_the_first_folder_still_used(self, svc):
+        self._tree(svc, "a/b/c/f.txt", "a/sibling.txt")
+        run(svc.delete("a/b/c/f.txt"))
+
+        run(svc.prune_empty_parents(["a/b/c/f.txt"]))
+
+        assert "a" in svc.blobs.folders and "a" in svc.index.entries
+        assert "a/b" not in svc.blobs.folders and "a/b" not in svc.index.entries
+        assert "a/sibling.txt" in svc.blobs.files
+
+    def test_many_paths_check_each_folder_once(self, svc):
+        self._tree(svc, "m/x/1.txt", "m/x/2.txt", "m/y/3.txt", "m/keep.txt")
+        for path in ("m/x/1.txt", "m/x/2.txt", "m/y/3.txt"):
+            run(svc.delete(path))
+        calls = []
+        remove = svc.blobs.remove_folder_if_empty
+
+        async def counting(path, disposable):
+            calls.append(path)
+            return await remove(path, disposable)
+
+        svc.blobs.remove_folder_if_empty = counting
+        run(svc.prune_empty_parents(["m/x/1.txt", "m/x/2.txt", "m/y/3.txt"]))
+
+        assert sorted(calls) == ["m", "m/x", "m/y"]
+        assert "m" in svc.blobs.folders and "m/x" not in svc.blobs.folders
+
+    def test_kept_folder_keeps_every_folder_above(self, svc):
+        self._tree(svc, "k/full/other.txt", "k/full/deep/f.txt")
+        run(svc.delete("k/full/deep/f.txt"))
+        calls = []
+        remove = svc.blobs.remove_folder_if_empty
+
+        async def counting(path, disposable):
+            calls.append(path)
+            return await remove(path, disposable)
+
+        svc.blobs.remove_folder_if_empty = counting
+        run(svc.prune_empty_parents(["k/full/deep/f.txt"]))
+
+        assert calls == ["k/full/deep", "k/full"]
+        assert "k" in svc.blobs.folders
+
+    def test_root_is_never_removed(self, svc):
+        run(svc.delete("top.txt"))
+        run(svc.prune_empty_parents(["top.txt", "", ".", "x/../.."]))
+        assert svc.events.events == [EntryDeleted("top.txt", is_dir=False)]
+
+    def test_os_artefacts_do_not_keep_a_folder(self, svc):
+        self._tree(svc, "j/f.txt", "j/.DS_Store", "j/Thumbs.db", "j/._f.txt")
+        run(svc.delete("j/f.txt"))
+
+        run(svc.prune_empty_parents(["j/f.txt"]))
+
+        assert not any(p.startswith("j") for p in (*svc.blobs.files, *svc.blobs.folders))
+        assert not any(p.startswith("j") for p in svc.index.entries)
+
+    def test_other_hidden_entries_keep_a_folder(self, svc):
+        self._tree(svc, "h/f.txt", "h/.poc-staging-abc")
+        run(svc.delete("h/f.txt"))
+
+        run(svc.prune_empty_parents(["h/f.txt"]))
+
+        assert "h" in svc.blobs.folders and "h/.poc-staging-abc" in svc.blobs.files
+
+    def test_plain_delete_keeps_the_folder(self, svc):
+        self._tree(svc, "p/q/f.txt")
+        run(svc.delete("p/q/f.txt"))
+        assert "p/q" in svc.blobs.folders and "p/q" in svc.index.entries
+
+    def test_blob_store_failure_is_logged_not_raised(self, svc, caplog):
+        self._tree(svc, "e/f/g.txt")
+        run(svc.delete("e/f/g.txt"))
+
+        async def broken(path, disposable):
+            raise PermissionError(path)
+
+        svc.blobs.remove_folder_if_empty = broken
+        with caplog.at_level(logging.WARNING):
+            run(svc.prune_empty_parents(["e/f/g.txt"]))
+
+        assert "Could not prune empty folder e/f" in caplog.text
+        assert "e/f" in svc.index.entries and "e" in svc.index.entries
+
+    def test_index_failure_is_logged_and_folder_still_goes(self, svc, caplog):
+        self._tree(svc, "i/f.txt")
+        run(svc.delete("i/f.txt"))
+
+        async def broken(paths):
+            raise RuntimeError("db down")
+
+        svc.index.remove = broken
+        with caplog.at_level(logging.WARNING):
+            run(svc.prune_empty_parents(["i/f.txt"]))
+
+        assert "i" not in svc.blobs.folders
+        assert "Index removal of i failed" in caplog.text
+
+
 class TestMakeFolder:
     def test_creates_and_indexes(self, svc):
         folder = run(svc.make_folder("new/deep"))

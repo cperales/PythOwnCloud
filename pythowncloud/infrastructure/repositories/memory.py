@@ -7,7 +7,7 @@ import posixpath
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import AsyncIterator, Collection, Iterator
+from typing import AsyncIterator, Callable, Collection, Iterator
 
 from pythowncloud.domain.entities import Entry, Folder, FolderListing, IndexRecord, StoredFile
 from pythowncloud.domain.exceptions import NoSuchUpload
@@ -217,6 +217,21 @@ class InMemoryBlobStore:
     async def delete(self, path: str) -> None:
         for store, p in self._tree(path):
             del store[p]
+
+    async def remove_folder_if_empty(
+        self, path: str, disposable: Callable[[str], bool]
+    ) -> list[str] | None:
+        if path in self.files:
+            return None
+        inside = [p for p in (*self.files, *self.folders) if _under(p, path) is not None]
+        if any(p in self.folders or "/" in _under(p, path) or not disposable(_under(p, path))
+               for p in inside):
+            return None
+        for p in inside:
+            del self.files[p]
+            self.contents.pop(p, None)
+        self.folders.pop(path, None)
+        return sorted(_under(p, path) for p in inside)
 
     async def make_folder(self, path: str, parents: bool) -> None:
         parent = posixpath.dirname(path)

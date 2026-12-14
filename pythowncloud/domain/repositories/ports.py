@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import AsyncContextManager, Collection, Iterator, Protocol
+from typing import AsyncContextManager, Callable, Collection, Iterator, Protocol
 
 from pythowncloud.domain.entities import Entry, FolderListing, IndexRecord, StoredFile
 from pythowncloud.domain.events import Event
@@ -197,6 +197,19 @@ class BlobStore(Protocol):
         """Copy a file (keeping its modification time) or a folder tree to dest;
         its parent folders are created. dest does not exist, or is a file the
         copy replaces in one step (the old file stays if the copy fails)."""
+        ...
+
+    async def remove_folder_if_empty(
+        self, path: str, disposable: Callable[[str], bool]
+    ) -> list[str] | None:
+        """Remove the folder at path if it holds nothing but files whose names
+        are disposable (they are deleted with it); never anything recursive.
+
+        Returns the names of those files when path is gone afterwards (removed,
+        or already missing), None when it is kept: it holds other entries
+        (an upload that arrives first wins), is not a folder, is or lies under
+        a link, or the removal failed.
+        """
         ...
 
     async def same(self, a: str, b: str) -> bool:
