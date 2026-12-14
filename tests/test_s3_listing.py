@@ -4,6 +4,8 @@ pagination, folders without an is_dir row, and clearing stale rows with DELETE.
 """
 
 import re
+import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -210,6 +212,20 @@ class TestDeleteClearsStaleRow:
 
         assert resp.status_code == 204
         assert key not in _keys(_list(client, prefix="ghost/"))
+
+
+class TestETagWithoutMD5:
+    def test_listing_sends_the_same_placeholder_as_head(self, client):
+        with sqlite3.connect(Path(settings.db_path_dir) / ".pythowncloud.db") as conn:
+            conn.execute("UPDATE files SET md5 = '' WHERE path = 'top.txt'")
+
+        xml = _list(client)
+        url, headers = _sign("HEAD", "/storage/top.txt", [])
+        head = client.head(url, headers=headers)
+
+        listed = re.search(r"<Key>top.txt</Key>.*?<ETag>([^<]+)</ETag>", xml).group(1)
+        assert listed == head.headers["etag"]
+        assert re.fullmatch(r'"[0-9a-f]+-[0-9a-f]+"', listed)
 
 
 class TestWebDAVSeesS3Folders:

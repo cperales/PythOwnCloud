@@ -9,6 +9,14 @@ from datetime import datetime, timezone
 from typing import Optional
 
 
+def placeholder_etag(size: int, modified_at: datetime) -> str:
+    """The ETag of a file whose MD5 is unknown: its size and time.
+
+    The "-" keeps clients from comparing it with the MD5 of what they download.
+    """
+    return f"{size:x}-{int(modified_at.timestamp() * 1_000_000):x}"
+
+
 def _format_iso8601(dt) -> str:
     """Format datetime (or ISO string) as ISO 8601 with Z suffix."""
     if isinstance(dt, str):
@@ -90,8 +98,7 @@ def build_list_objects_v2(
         contents = ET.SubElement(root, "Contents")
         ET.SubElement(contents, "Key").text = obj.path
         ET.SubElement(contents, "LastModified").text = _format_iso8601(obj.modified_at)
-        # Use md5 field for ETag if available, fallback to truncated checksum
-        etag = obj.md5 or obj.checksum[:16]
+        etag = obj.md5 or placeholder_etag(obj.size, obj.modified_at)
         ET.SubElement(contents, "ETag").text = f'"{etag}"'
         ET.SubElement(contents, "Size").text = str(obj.size)
         ET.SubElement(contents, "StorageClass").text = "STANDARD"

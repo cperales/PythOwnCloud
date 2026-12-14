@@ -4,6 +4,8 @@ no database.
 """
 
 import asyncio
+import hashlib
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -62,6 +64,37 @@ def test_unchanged_files_are_left_alone(service):
     run(service)
 
     assert run(service)["updated"] == 0
+
+
+def test_missing_md5_is_backfilled_once(service):
+    run(service)
+    indexed = service.index.entries["docs/a.txt"]
+    service.index.put(replace(indexed, md5=""))
+
+    assert run(service)["updated"] == 1
+    assert service.index.entries["docs/a.txt"] == indexed
+    assert run(service)["updated"] == 0
+
+
+def test_missing_md5_is_not_backfilled_over_damaged_contents(service, caplog):
+    run(service)
+    row = replace(service.index.entries["docs/a.txt"], md5="", checksum=hashlib.sha256(b"was").hexdigest())
+    service.index.put(row)
+
+    counts = run(service)
+
+    assert (counts["updated"], counts["errors"], counts["deleted"]) == (0, 1, 0)
+    assert service.index.entries["docs/a.txt"] == row
+    assert "docs/a.txt" in caplog.text
+
+
+def test_multipart_md5_is_kept(service):
+    run(service)
+    row = replace(service.index.entries["docs/a.txt"], md5="0" * 32 + "-2")
+    service.index.put(row)
+
+    assert run(service)["updated"] == 0
+    assert service.index.entries["docs/a.txt"] == row
 
 
 def test_changed_file_is_indexed_again(service):
