@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     thumb_max_source_bytes: int = 500 * 1024 * 1024  # skip huge files in scan
     thumb_cache_ttl: int = 60                          # TTLCache seconds
     thumb_max_concurrent: int = 2                      # max ffmpeg processes (also scan thumbnail workers)
+    thumb_ffmpeg_timeout_seconds: float = 60           # kill an ffmpeg that runs longer
     scan_hash_workers: int = 1                         # files the scanner stats/hashes at once (keep 1 on spinning disks)
 
     # Phase 3.2: Deferred thumbnails during bulk uploads

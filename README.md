@@ -229,6 +229,7 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `POC_THUMB_BURST_COOLDOWN_SECONDS` | Idle time before resuming thumbnail generation | `60` |
 | `POC_THUMB_AUTO_SCAN_AFTER_BURST` | Trigger scan after bulk upload completes | `true` |
 | `POC_THUMB_MAX_CONCURRENT` | Max ffmpeg thumbnail jobs at once (also the scan's thumbnail workers) | `2` |
+| `POC_THUMB_FFMPEG_TIMEOUT_SECONDS` | Kill a thumbnail ffmpeg that runs longer than this, so a broken file can't block thumbnail generation | `60` |
 | `POC_SCAN_HASH_WORKERS` | Files the scan stats and hashes at once; keep `1` on spinning or USB 2.0 disks | `1` |
 | `POC_S3_ACCESS_KEY` | S3 API access key ID | `pythowncloud` |
 | `POC_S3_SECRET_KEY` | S3 API secret access key | required |
