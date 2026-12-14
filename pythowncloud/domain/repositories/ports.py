@@ -89,6 +89,31 @@ class FileIndex(Protocol):
         ...
 
 
+class SessionStore(Protocol):
+    """Login sessions: token -> expiry."""
+
+    @property
+    def available(self) -> bool:
+        """False while the store cannot be reached. Checks then fail."""
+        ...
+
+    async def create(self, token: str, expires_at: datetime) -> None:
+        """Remember token until expires_at."""
+        ...
+
+    async def valid(self, token: str) -> bool:
+        """Whether token exists and has not expired."""
+        ...
+
+    async def delete(self, token: str) -> None:
+        """Forget token. No error when it does not exist."""
+        ...
+
+    async def purge_expired(self) -> int:
+        """Remove every expired session. Returns how many there were."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class BlobStat:
     """What the blob store knows about a path."""

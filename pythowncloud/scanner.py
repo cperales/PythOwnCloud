@@ -10,7 +10,6 @@ import logging
 import time
 
 from pythowncloud.config import settings
-import pythowncloud.db as db
 from pythowncloud.infrastructure.container import default_container
 
 logger = logging.getLogger(__name__)
@@ -31,7 +30,7 @@ async def run_scan() -> dict:
         thumb_workers=settings.thumb_max_concurrent,
         queue_size=_QUEUE_MAXSIZE,
     )
-    purged = await db.purge_expired_sessions()
+    purged = await default_container.sessions.purge_expired()
 
     duration = round(time.monotonic() - started, 1)
     logger.info(

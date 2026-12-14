@@ -16,6 +16,7 @@ from pythowncloud.domain.repositories import (
     FileIndex,
     ListingCache,
     MultipartStore,
+    SessionStore,
     Staging,
     Thumbnails,
 )
@@ -34,6 +35,7 @@ class Container:
     uploads: UploadService
     multipart: MultipartService
     reconcile: ReconcileService
+    sessions: SessionStore
 
     @classmethod
     def build(
@@ -44,6 +46,7 @@ class Container:
         staging: Staging,
         multipart_store: MultipartStore,
         thumbnails: Thumbnails,
+        sessions: SessionStore,
         subscribers: tuple[Subscriber, ...] = (),
     ) -> "Container":
         """Wire the services. The listing cache always follows the events;
@@ -63,6 +66,7 @@ class Container:
             uploads=uploads,
             multipart=MultipartService(multipart_store, uploads),
             reconcile=ReconcileService(index, blobs, thumbnails, events),
+            sessions=sessions,
         )
 
 
@@ -75,6 +79,7 @@ def build_default_container() -> Container:
     from pythowncloud.infrastructure.repositories.local_staging import LocalStaging
     from pythowncloud.infrastructure.repositories.local_thumbnails import LocalThumbnails
     from pythowncloud.infrastructure.repositories.sqlite_index import SqliteFileIndex
+    from pythowncloud.infrastructure.repositories.sqlite_sessions import SqliteSessionStore
     from pythowncloud.infrastructure.repositories.ttl_cache import TTLListingCache
 
     return Container.build(
@@ -84,6 +89,7 @@ def build_default_container() -> Container:
         staging=LocalStaging(),
         multipart_store=LocalMultipartStore(),
         thumbnails=LocalThumbnails(),
+        sessions=SqliteSessionStore(),
         subscribers=(thumbnail_subscriber,),
     )
 
