@@ -1,5 +1,5 @@
 """
-Tests for S3 ListObjects V1 and V2 against a real database: flat vs delimited listings,
+Tests for S3 ListObjectsV2 against a real database: flat vs delimited listings,
 pagination, folders without an is_dir row, and clearing stale rows with DELETE.
 """
 
@@ -74,43 +74,13 @@ def _walk(client, **params):
     token = None
     while True:
         request = dict(params, continuation_token=token) if token else params
-        xml = _list(client, list_type="2", **request)
+        xml = _list(client, **request)
         pages.append(_keys(xml) + _prefixes(xml))
         match = re.search(r"<NextContinuationToken>([^<]+)<", xml)
         if not match:
             assert "<IsTruncated>false</IsTruncated>" in xml
             return pages
         token = match.group(1)
-
-
-@pytest.mark.parametrize("delimiter", ["", "/"])
-def test_v1_marker_walk(client, delimiter):
-    expected = sorted(k for k in KEYS if k.startswith("photos/"))
-    if delimiter:
-        expected = ["photos/2024/", "photos/2025/", "photos/a.jpg", "photos/b.jpg", "photos/c.jpg"]
-    marker = ""
-    seen = []
-    for _ in range(3):
-        xml = _list(client, prefix="photos/", delimiter=delimiter, max_keys="2", marker=marker)
-        assert "<NextContinuationToken>" not in xml
-        assert "<KeyCount>" not in xml
-        if marker:
-            assert f"<Marker>{marker}</Marker>" in xml
-        page = sorted(_keys(xml) + _prefixes(xml))
-        seen.extend(page)
-        if "<IsTruncated>false</IsTruncated>" in xml:
-            assert "<NextMarker>" not in xml
-            break
-        marker = page[-1]
-        assert f"<NextMarker>{marker}</NextMarker>" in xml
-    else:
-        pytest.fail("V1 listing did not finish")
-    assert seen == expected
-
-
-def test_v2_start_after_then_continuation(client):
-    pages = _walk(client, prefix="photos/", start_after="photos/a.jpg", max_keys="1")
-    assert pages == [["photos/b.jpg"], ["photos/c.jpg"]]
 
 
 class TestFlatListing:
@@ -163,6 +133,68 @@ class TestDelimitedListing:
         assert _keys(xml) == []
         assert _prefixes(xml) == []
         assert "<IsTruncated>false</IsTruncated>" in xml
+
+
+class TestListObjectsV1Marker:
+    """V1 clients (no list-type=2) page with ?marker=; ignoring it looped them forever."""
+
+    def _walk_v1(self, client, **params):
+        pages, marker = [], None
+        while True:
+            xml = _list(client, **(dict(params, marker=marker) if marker else params))
+            pages.append(_keys(xml) + _prefixes(xml))
+            match = re.search(r"<NextMarker>([^<]+)<", xml)
+            if not match:
+                assert "<IsTruncated>false</IsTruncated>" in xml
+                return pages
+            assert len(pages) < 10, "marker is not advancing"
+            marker = match.group(1)
+
+    def test_flat_listing_follows_marker(self, client):
+        pages = self._walk_v1(client, prefix="photos/", max_keys="2")
+
+        assert len(pages) == 3
+        assert sum(pages, []) == sorted(k for k in KEYS if k.startswith("photos/"))
+
+    def test_delimited_listing_follows_marker(self, client):
+        pages = self._walk_v1(client, prefix="photos/", delimiter="/", max_keys="2")
+
+        assert [len(page) for page in pages] == [2, 2, 1]
+
+    def test_marker_starts_after_the_given_key(self, client):
+        xml = _list(client, prefix="photos/", delimiter="/", marker="photos/a.jpg")
+
+        assert _keys(xml) == ["photos/b.jpg", "photos/c.jpg"]
+        assert _prefixes(xml) == []
+        assert "<Marker>photos/a.jpg</Marker>" in xml
+
+    def test_v2_ignores_marker_and_has_no_v1_fields(self, client):
+        xml = _list(client, list_type="2", prefix="photos/", max_keys="2", marker="photos/b.jpg")
+
+        assert _keys(xml) == ["photos/2024/d.jpg", "photos/2025/deep/f.jpg"]
+        assert "<NextMarker>" not in xml
+        assert "<Marker>" not in xml
+
+
+class TestListObjectsV2StartAfter:
+    """V2 clients can start a listing after a key; it used to come back from the top."""
+
+    def test_start_after_skips_earlier_keys(self, client):
+        xml = _list(client, list_type="2", prefix="photos/", delimiter="/", start_after="photos/a.jpg")
+
+        assert _keys(xml) == ["photos/b.jpg", "photos/c.jpg"]
+        assert _prefixes(xml) == []
+
+    def test_continuation_token_takes_precedence_over_start_after(self, client):
+        pages = _walk(client, list_type="2", prefix="photos/", start_after="photos/a.jpg", max_keys="1")
+
+        assert pages == [["photos/b.jpg"], ["photos/c.jpg"]]
+
+    def test_v1_ignores_start_after(self, client):
+        xml = _list(client, prefix="photos/", delimiter="/", start_after="photos/a.jpg")
+
+        assert _prefixes(xml) == ["photos/2024/", "photos/2025/"]
+        assert "photos/a.jpg" in _keys(xml)
 
 
 class TestDeleteClearsStaleRow:

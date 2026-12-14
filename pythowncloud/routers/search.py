@@ -1,6 +1,6 @@
 """API search and scan endpoints."""
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _scan_running = False
+# Summary of the last finished scan, so it can be read back whatever the log level.
+_last_scan: dict | None = None
 
 
 @router.get("/api/search")
@@ -45,12 +47,30 @@ async def trigger_scan(
     _scan_running = True
 
     async def _run_and_clear():
-        global _scan_running
+        global _scan_running, _last_scan
         try:
-            await scanner.run_scan()
+            try:
+                result = await scanner.run_scan()
+            except Exception as e:
+                logger.exception("Scan failed")
+                result = {"error": f"{type(e).__name__}: {e}"}
+            # Recorded before the flag clears, so "idle" always comes with this scan's result.
+            _last_scan = {
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "result": result,
+            }
         finally:
             _listing_cache.clear()
             _scan_running = False
 
     background_tasks.add_task(_run_and_clear)
     return {"message": "Scan started", "status": "running"}
+
+
+@router.get("/api/scan")
+async def scan_status(_key: str = Depends(verify_api_key)):
+    """Whether a scan is running, and the summary of the last one to finish."""
+    return {
+        "status": "running" if _scan_running else "idle",
+        "last_scan": _last_scan,
+    }

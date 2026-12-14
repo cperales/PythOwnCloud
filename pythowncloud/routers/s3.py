@@ -242,7 +242,7 @@ async def get_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
             '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>',
             media_type="application/xml",
         )
-    return await _list_objects(request)
+    return await _list_objects_v2(request)
 
 
 # ─── Single-Object Operations ──────────────────────────────────────────────
@@ -490,7 +490,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
         # Check if this is bucket listing (no key or empty key)
         if not key or key == "":
-            return await _list_objects(request)
+            return await _list_objects_v2(request)
 
         target = safe_path(key)
         if not target.exists():
@@ -1064,8 +1064,8 @@ def _continuation_token(key: str) -> str:
     return base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
 
 
-async def _list_objects(request: Request) -> Response:
-    """List objects using a V1 marker or V2 continuation token."""
+async def _list_objects_v2(request: Request) -> Response:
+    """GET /storage?list-type=2[&prefix=...&delimiter=...] — list objects."""
     try:
         raw_prefix = request.query_params.get("prefix", "")
         delimiter = request.query_params.get("delimiter", "")
@@ -1074,10 +1074,18 @@ async def _list_objects(request: Request) -> Response:
         # Separate raw prefix (for XML response) from normalized prefix (for DB queries)
         prefix_for_db = raw_prefix.lstrip("/").rstrip("/")
 
-        v2 = request.query_params.get("list-type") == "2"
-        marker = request.query_params.get("marker", "")
-        after_key = request.query_params.get("start-after", "") if v2 else marker
-        continuation_tok = request.query_params.get("continuation-token") if v2 else None
+        # ListObjects V1 (no list-type=2) pages with ?marker=<last key> instead of a
+        # continuation token. Ignoring it returns page one forever (an endless client loop).
+        is_v1 = request.query_params.get("list-type") != "2"
+        marker = request.query_params.get("marker", "") if is_v1 else ""
+
+        # V2 starts after ?start-after= on the first page; the continuation token of a
+        # later page takes precedence (the client sends both).
+        start_after = "" if is_v1 else request.query_params.get("start-after", "")
+
+        # Decode keyset cursor from continuation-token query param
+        continuation_tok = request.query_params.get("continuation-token", "")
+        after_key = marker or start_after
         if continuation_tok:
             try:
                 after_key = base64.urlsafe_b64decode(
@@ -1100,7 +1108,10 @@ async def _list_objects(request: Request) -> Response:
             if is_truncated:
                 objects = objects[:max_keys]
 
-            last_key = objects[-1]["path"] if is_truncated and objects else None
+            # Compute next continuation token: base64-encode the last object's path
+            next_key = objects[-1]["path"] if is_truncated and objects else None
+            next_token = _continuation_token(next_key) if next_key else None
+
             key_count = len(objects)
             common_prefixes = []
         else:
@@ -1118,7 +1129,8 @@ async def _list_objects(request: Request) -> Response:
             page = keys[:max_keys]
             is_truncated = bool(page) and len(keys) > max_keys
 
-            last_key = page[-1] if is_truncated else None
+            next_key = page[-1] if is_truncated else None
+            next_token = _continuation_token(next_key) if next_key else None
             objects = [objects_by_key[key] for key in page if key in objects_by_key]
             common_prefixes = [key for key in page if key not in objects_by_key]
             key_count = len(page)
@@ -1134,15 +1146,15 @@ async def _list_objects(request: Request) -> Response:
                 key_count=key_count,
                 max_keys=max_keys,
                 is_truncated=is_truncated,
-                next_continuation_token=_continuation_token(last_key) if v2 and last_key else None,
-                marker=None if v2 else marker,
-                next_marker=None if v2 else last_key,
+                next_continuation_token=next_token,
+                v1_marker=marker if is_v1 else None,
+                next_marker=next_key if is_v1 and is_truncated else None,
             ),
             media_type="application/xml",
             status_code=200,
         )
     except Exception as e:
-        logger.error("ListObjects error: %s", e, exc_info=True)
+        logger.error("ListObjectsV2 error: %s", e, exc_info=True)
         return Response(
             content=build_error("InternalError", "Failed to list objects"),
             media_type="application/xml",
