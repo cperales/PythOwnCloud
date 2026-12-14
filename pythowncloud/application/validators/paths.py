@@ -1,7 +1,7 @@
 """Path rules shared by every protocol."""
 import posixpath
 
-from pythowncloud.domain.exceptions import InvalidPath
+from pythowncloud.domain.exceptions import InvalidPath, RootNotAllowed
 
 
 def normalize_path(user_path: str, *, allow_root: bool = True) -> str:
@@ -21,8 +21,13 @@ def normalize_path(user_path: str, *, allow_root: bool = True) -> str:
     if normalized == ".":
         normalized = ""
     if not allow_root and normalized == "":
-        raise InvalidPath(user_path, "Operation on the storage root is not allowed")
+        raise RootNotAllowed(user_path, "Operation on the storage root is not allowed")
     return normalized
+
+
+def is_inside(path: str, folder: str) -> bool:
+    """Whether a normalized path is strictly under a normalized folder."""
+    return folder == "" and path != "" or path.startswith(folder + "/")
 
 
 def parent_of(path: str) -> str:

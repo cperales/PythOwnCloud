@@ -328,3 +328,27 @@ def move_thumbnail(source_rel_path: str, dest_rel_path: str) -> None:
     # Update cache: mark destination as existing (if source existed)
     if source_thumb.exists() or dest_thumb.exists():
         _thumb_exists_cache[dest_rel_path] = dest_thumb.exists()
+
+
+def move_thumbnail_tree(source_rel_path: str, dest_rel_path: str) -> None:
+    """Move the thumbnails of everything under a moved directory.
+
+    Blocking (rename, mkdir): call it through asyncio.to_thread(). Clear the
+    exists-cache separately, on the event loop, with
+    invalidate_cache_for_directory() for both paths.
+    """
+    if source_rel_path in ("", ".") or dest_rel_path in ("", "."):
+        return
+    root = settings.thumbnails_path.resolve()
+    source = (root / source_rel_path).resolve()
+    dest = (root / dest_rel_path).resolve()
+    for tree in (source, dest):
+        if tree == root or not tree.is_relative_to(root):
+            return
+    if not source.is_dir():
+        return
+    if dest.exists():
+        # Thumbnails of whatever was at dest before belong to deleted files
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(dest)

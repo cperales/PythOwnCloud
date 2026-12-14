@@ -1,17 +1,13 @@
 """
 WebDAV Server — endpoints under /dav/ for native file manager clients.
-Reuses existing file operation logic (safe_path, upsert_file, delete_file_row, etc.)
+Uploads still use safe_path and upsert_file; delete, MKCOL, MOVE and COPY call StorageService.
 Authentication uses HTTP Basic Auth (via verify_basic_auth).
 """
 
 import hashlib
 import logging
 import mimetypes
-import os
-import shutil
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -19,13 +15,13 @@ from pythowncloud.responses import DisconnectAwareFileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
-from pythowncloud.helpers import declared_content_length, get_storage, remove_directory, safe_path
+from pythowncloud.helpers import declared_content_length, get_storage, safe_path
 from pythowncloud.cache import invalidate_listing_cache
 from pythowncloud.uploads import finalize_upload_async, new_temp_path
 from pythowncloud.webdav_xml import build_propfind_response
-from pythowncloud.application.services import ListingService
-from pythowncloud.domain.exceptions import InvalidPath, NotFound
-from pythowncloud.infrastructure.handlers.dependencies import get_listing
+from pythowncloud.application.services import ListingService, StorageService
+from pythowncloud.domain.exceptions import AlreadyExists, InvalidPath, NotAFolder, NotFound
+from pythowncloud.infrastructure.handlers.dependencies import get_listing, get_storage_service
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 
@@ -262,36 +258,15 @@ async def upload_file(
 async def delete_item(
     file_path: str,
     _auth: str = Depends(verify_basic_auth),
+    storage: StorageService = Depends(get_storage_service),
 ):
     """DELETE /dav/{file_path} — delete a file or directory."""
-    target = safe_path(file_path, allow_root=False)
-    if not target.exists():
+    try:
+        await storage.delete(file_path)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFound:
         raise HTTPException(status_code=404, detail="Not found")
-
-    rel = str(target.relative_to(get_storage()))
-
-    if target.is_dir():
-        # Delete directory, all contents and their thumbnails
-        await remove_directory(target, rel)
-        if db.get_pool() is not None:
-            try:
-                await db.delete_directory_rows(rel)
-            except Exception:
-                logger.warning("DB delete failed after WebDAV dir removal of %s", file_path, exc_info=True)
-    else:
-        # Delete file
-        target.unlink()
-        try:
-            thumbnails.invalidate_thumbnail(rel)
-        except Exception:
-            logger.warning("Thumbnail cleanup failed for %s", file_path, exc_info=True)
-        if db.get_pool() is not None:
-            try:
-                await db.delete_file_row(rel)
-            except Exception:
-                logger.warning("DB delete failed after WebDAV file removal of %s", file_path, exc_info=True)
-
-    invalidate_listing_cache(rel)
     return Response(status_code=204)
 
 
@@ -299,37 +274,30 @@ async def delete_item(
 async def make_directory(
     dir_path: str,
     _auth: str = Depends(verify_basic_auth),
+    storage: StorageService = Depends(get_storage_service),
 ):
-    """MKCOL /dav/{dir_path} — create a directory."""
-    target = safe_path(dir_path)
-
-    # Check if parent exists (WebDAV spec: parent must exist)
-    if not target.parent.exists():
+    """MKCOL /dav/{dir_path} — create a directory (WebDAV spec: the parent must exist)."""
+    try:
+        await storage.make_folder(dir_path, parents=False)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except (NotFound, NotAFolder):
         raise HTTPException(status_code=409, detail="Parent directory does not exist")
-
-    # Create directory if it doesn't exist
-    target.mkdir(exist_ok=True)
-
-    # Update database
-    if db.get_pool() is not None:
-        rel = str(target.relative_to(get_storage()))
-        try:
-            mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-            await db.upsert_file(
-                path=rel,
-                filename=target.name,
-                extension=None,
-                size=0,
-                checksum="",
-                is_dir=True,
-                modified_at=mtime,
-            )
-        except Exception:
-            logger.warning("DB upsert failed after WebDAV MKCOL of %s", dir_path, exc_info=True)
-
-    rel = str(target.relative_to(get_storage()))
-    invalidate_listing_cache(rel)
+    except AlreadyExists:
+        raise HTTPException(status_code=405, detail="A file already exists at this path")
     return Response(status_code=201)
+
+
+def _destination(request: Request) -> str:
+    """The storage path in the Destination header (scheme, host and port stripped)."""
+    destination_header = request.headers.get("Destination")
+    if not destination_header:
+        raise HTTPException(status_code=400, detail="Missing Destination header")
+    # Example: "http://localhost:8000/dav/new/path" -> "new/path"
+    dest_path = urlparse(destination_header).path
+    if not dest_path.startswith("/dav/"):
+        raise HTTPException(status_code=400, detail="Invalid Destination path")
+    return dest_path[5:].lstrip("/")
 
 
 @router.api_route("/{file_path:path}", methods=["MOVE"])
@@ -337,71 +305,22 @@ async def move_item(
     file_path: str,
     request: Request,
     _auth: str = Depends(verify_basic_auth),
+    storage: StorageService = Depends(get_storage_service),
 ):
-    """MOVE /dav/{file_path} — move/rename a file or directory (Destination header)."""
-    source = safe_path(file_path, allow_root=False)
-    if not source.exists():
-        raise HTTPException(status_code=404, detail="Source not found")
+    """MOVE /dav/{file_path} — move/rename a file or directory (Destination header).
 
-    # Parse Destination header
-    destination_header = request.headers.get("Destination")
-    if not destination_header:
-        raise HTTPException(status_code=400, detail="Missing Destination header")
-
-    # Strip scheme/host/port from destination URL to get path
-    # Example: "http://localhost:8000/dav/new/path" -> "/dav/new/path"
-    parsed = urlparse(destination_header)
-    dest_path = parsed.path
-    if not dest_path.startswith("/dav/"):
-        raise HTTPException(status_code=400, detail="Invalid Destination path")
-    dest_rel_path = dest_path[5:].lstrip("/")
-
-    dest = safe_path(dest_rel_path, allow_root=False)
-
-    # Check if source and dest are the same
-    if source.resolve() == dest.resolve():
-        return Response(status_code=204)
-
-    # Check if destination already exists
-    overwrite_header = request.headers.get("Overwrite", "T").upper()
-    if dest.exists():
-        if overwrite_header != "T":
-            raise HTTPException(status_code=412, detail="Destination exists (Overwrite: F)")
-
-    # Ensure parent of destination exists
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    # Move on filesystem
-    # Before the move: afterwards the source path is gone and is_dir() is False
-    source_is_dir = source.is_dir()
-    shutil.move(str(source), str(dest))
-
-    # Update database
-    storage = get_storage()
-    rel_source = str(source.relative_to(storage))
-    rel_dest = str(dest.relative_to(storage))
-
-    if db.get_pool() is not None:
-        try:
-            if source_is_dir:
-                await db.move_directory_rows(rel_source, rel_dest)
-            else:
-                await db.move_file_row(rel_source, rel_dest)
-        except Exception:
-            logger.warning("DB move failed for WebDAV %s -> %s", rel_source, rel_dest, exc_info=True)
-
-    # Move thumbnail if applicable
+    With Overwrite: T (the default) an existing destination is replaced, folders too.
+    """
+    overwrite = request.headers.get("Overwrite", "T").upper() == "T"
     try:
-        ext = Path(rel_dest).suffix.lstrip(".").lower()
-        if thumbnails.is_thumbable(ext):
-            thumbnails.move_thumbnail(rel_source, rel_dest)
-    except Exception:
-        logger.warning("Thumbnail move failed for %s -> %s", rel_source, rel_dest, exc_info=True)
-
-    invalidate_listing_cache(rel_source)
-    invalidate_listing_cache(rel_dest)
-
-    return Response(status_code=201)
+        moved = await storage.move(file_path, _destination(request), overwrite=overwrite)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Source not found")
+    except AlreadyExists:
+        raise HTTPException(status_code=412, detail="Destination exists (Overwrite: F)")
+    return Response(status_code=204 if moved is None else 201)
 
 
 @router.api_route("/{file_path:path}", methods=["COPY"])
@@ -409,88 +328,19 @@ async def copy_item(
     file_path: str,
     request: Request,
     _auth: str = Depends(verify_basic_auth),
+    storage: StorageService = Depends(get_storage_service),
 ):
-    """COPY /dav/{file_path} — copy a file or directory (Destination header)."""
-    source = safe_path(file_path, allow_root=False)
-    if not source.exists():
+    """COPY /dav/{file_path} — copy a file or directory (Destination header).
+
+    With Overwrite: T (the default) an existing destination is replaced, folders too.
+    """
+    overwrite = request.headers.get("Overwrite", "T").upper() == "T"
+    try:
+        await storage.copy(file_path, _destination(request), overwrite=overwrite)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFound:
         raise HTTPException(status_code=404, detail="Source not found")
-
-    # Parse Destination header
-    destination_header = request.headers.get("Destination")
-    if not destination_header:
-        raise HTTPException(status_code=400, detail="Missing Destination header")
-
-    # Strip scheme/host/port from destination URL
-    parsed = urlparse(destination_header)
-    dest_path = parsed.path
-    if not dest_path.startswith("/dav/"):
-        raise HTTPException(status_code=400, detail="Invalid Destination path")
-    dest_rel_path = dest_path[5:].lstrip("/")
-
-    dest = safe_path(dest_rel_path, allow_root=False)
-
-    # Check if destination already exists
-    overwrite_header = request.headers.get("Overwrite", "T").upper()
-    if dest.exists():
-        if overwrite_header != "T":
-            raise HTTPException(status_code=412, detail="Destination exists (Overwrite: F)")
-        if dest.is_dir():
-            shutil.rmtree(dest)
-        else:
-            dest.unlink()
-
-    # Ensure parent directory exists
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    # Copy on filesystem
-    if source.is_dir():
-        shutil.copytree(str(source), str(dest))
-    else:
-        shutil.copy2(str(source), str(dest))
-
-    # Update database
-    storage = get_storage()
-    rel_dest = str(dest.relative_to(storage))
-
-    if db.get_pool() is not None:
-        try:
-            if dest.is_dir():
-                # For directory copies, upsert the top-level dir row
-                mtime = datetime.fromtimestamp(dest.stat().st_mtime, tz=timezone.utc)
-                await db.upsert_file(
-                    path=rel_dest,
-                    filename=dest.name,
-                    extension=None,
-                    size=0,
-                    checksum="",
-                    is_dir=True,
-                    modified_at=mtime,
-                )
-            else:
-                # For file copies, upsert with new checksum
-                mtime = datetime.fromtimestamp(dest.stat().st_mtime, tz=timezone.utc)
-                size = dest.stat().st_size
-                checksum = ""
-                try:
-                    h = hashlib.sha256()
-                    with open(dest, "rb") as f:
-                        while chunk := f.read(8192):
-                            h.update(chunk)
-                    checksum = h.hexdigest()
-                except Exception:
-                    pass
-                ext = dest.suffix.lstrip(".").lower() or None
-                await db.upsert_file(
-                    path=rel_dest,
-                    filename=dest.name,
-                    extension=ext,
-                    size=size,
-                    checksum=checksum,
-                    is_dir=False,
-                    modified_at=mtime,
-                )
-        except Exception:
-            logger.warning("DB upsert failed after WebDAV COPY to %s", rel_dest, exc_info=True)
-
-    invalidate_listing_cache(rel_dest)
+    except AlreadyExists:
+        raise HTTPException(status_code=412, detail="Destination exists (Overwrite: F)")
     return Response(status_code=201)

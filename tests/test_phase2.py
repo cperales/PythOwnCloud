@@ -185,13 +185,23 @@ class TestPhase1WithDB:
         assert r.status_code == 200
         assert r.content == b"download me"
 
-    def test_listing_uses_db(self, client_no_db, auth):
-        client_no_db.put(
-            "/files/p2fs/test.txt",
-            headers=auth,
-            content=b"fallback test",
-        )
-        r = client_no_db.get("/files/p2fs/", headers=auth)
+    def test_listing_uses_db(self, client_no_db, auth, tmp_path, monkeypatch):
+        # Listings come only from the database (the REST disk fallback is gone, #36),
+        # so start the app to open one.
+        import pythowncloud.main as main
+
+        async def no_scan():
+            return {}
+
+        monkeypatch.setattr(config.settings, "db_path_dir", str(tmp_path))
+        monkeypatch.setattr(main, "run_scan", no_scan)
+        with client_no_db:
+            client_no_db.put(
+                "/files/p2fs/test.txt",
+                headers=auth,
+                content=b"db listing test",
+            )
+            r = client_no_db.get("/files/p2fs/", headers=auth)
         assert r.status_code == 200
         body = r.json()
         assert isinstance(body["items"], list)

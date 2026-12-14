@@ -26,3 +26,11 @@ class AlreadyExists(StorageError):
 
 class InvalidPath(StorageError):
     """The path escapes the storage root, or names the root where that is not allowed."""
+
+
+class IsAFolder(StorageError):
+    """The path is a folder, where a file was expected."""
+
+
+class RootNotAllowed(InvalidPath):
+    """The path names the storage root, where the operation would delete, move or overwrite it."""

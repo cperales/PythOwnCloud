@@ -60,3 +60,27 @@ class SqliteFileIndex:
         if limit > 0:
             rows = rows[:limit]  # db.list_all_under fetches one extra row
         return [row_to_entry(row) for row in rows]
+
+    async def upsert(self, entry: Entry) -> None:
+        if entry.is_dir:
+            await db.upsert_file(
+                path=entry.path, filename=entry.name, extension=None, size=0,
+                checksum="", is_dir=True, modified_at=entry.modified_at,
+            )
+        else:
+            await db.upsert_file(
+                path=entry.path, filename=entry.name, extension=entry.extension,
+                size=entry.size, checksum=entry.checksum, is_dir=False,
+                modified_at=entry.modified_at, md5=entry.md5,
+            )
+
+    async def delete(self, path: str) -> None:
+        # The row itself and every row under it
+        await db.delete_directory_rows(path)
+
+    async def move(self, source: str, dest: str) -> None:
+        # The row itself and every row under it
+        await db.move_directory_rows(source, dest)
+
+    async def copy(self, source: str, dest: str) -> None:
+        await db.copy_rows(source, dest)

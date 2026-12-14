@@ -1,6 +1,10 @@
 """BlobStore adapter for a folder on the local disk."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
@@ -60,3 +64,62 @@ class LocalDiskBlobStore:
                 yield child.name, _stat_of(child)
             except (PermissionError, FileNotFoundError):
                 continue
+
+    # Changes. Every blocking call runs in a worker thread, so a large delete,
+    # move or copy on a slow USB disk doesn't stall the other requests.
+
+    async def delete(self, path: str) -> None:
+        full = self.resolve(path)
+        if full.is_dir() and not full.is_symlink():
+            await asyncio.to_thread(shutil.rmtree, full)
+        else:
+            full.unlink(missing_ok=True)
+
+    async def make_folder(self, path: str, parents: bool) -> None:
+        self.resolve(path).mkdir(parents=parents, exist_ok=True)
+
+    async def move(self, source: str, dest: str) -> None:
+        src, dst = self.resolve(source), self.resolve(dest)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.move, str(src), str(dst))
+
+    async def copy(self, source: str, dest: str) -> None:
+        src, dst = self.resolve(source), self.resolve(dest)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            await asyncio.to_thread(shutil.copytree, src, dst)
+        else:
+            await asyncio.to_thread(_copy_file_replacing, src, dst)
+
+    async def same(self, a: str, b: str) -> bool:
+        try:
+            return os.path.samefile(self.resolve(a), self.resolve(b))
+        except OSError:
+            return False
+
+    async def hash(self, path: str) -> tuple[str, str]:
+        return await asyncio.to_thread(_hash_file, self.resolve(path))
+
+    async def set_modified(self, path: str, modified_at: datetime) -> None:
+        ts = modified_at.timestamp()
+        os.utime(self.resolve(path), (ts, ts))
+
+
+def _copy_file_replacing(src: Path, dst: Path) -> None:
+    """copy2 through a hidden sibling, then one rename: an existing dst is only
+    replaced by a complete copy."""
+    temp = dst.with_name(f".poc-copy-{os.getpid()}-{id(dst)}-{dst.name}")
+    try:
+        shutil.copy2(src, temp)
+        os.replace(temp, dst)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _hash_file(path: Path) -> tuple[str, str]:
+    sha256, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            sha256.update(chunk)
+            md5.update(chunk)
+    return sha256.hexdigest(), md5.hexdigest()

@@ -13,8 +13,6 @@ import binascii
 import hashlib
 import json
 import logging
-import os
-import shutil
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -28,10 +26,19 @@ from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.cache import invalidate_listing_cache
-from pythowncloud.domain.exceptions import InvalidPath
+from pythowncloud.application.services import StorageService
+from pythowncloud.domain.exceptions import (
+    AlreadyExists,
+    InvalidPath,
+    IsAFolder,
+    NotAFolder,
+    NotFound,
+    RootNotAllowed,
+)
+from pythowncloud.infrastructure.container import default_container
 from pythowncloud.infrastructure.handlers.dependencies import get_listing
 from pythowncloud.config import settings
-from pythowncloud.helpers import declared_content_length, get_storage, remove_directory, safe_path
+from pythowncloud.helpers import declared_content_length, get_storage, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
@@ -266,7 +273,7 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
     # CopyObject (x-amz-copy-source header present)
     if request.headers.get("x-amz-copy-source"):
-        return await _copy_object(key, request)
+        return await _copy_object(key, request, _storage_service(request))
 
     # Check for multipart parameters
     part_number_str = request.query_params.get("partNumber")
@@ -282,25 +289,22 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
     logger.info("S3 PUT received [%02d:%02d:%02d]: key=%s, content-length=%s, content-sha256=%s",
                 now.hour, now.minute, now.second, key, request.headers.get("content-length"), content_sha256)
     try:
-        # Only a directory marker may name the root; a file upload must not replace it
-        target = safe_path(key, allow_root=key.endswith("/"))
-
-        # Check if this is an empty directory (trailing slash)
+        # A directory marker (trailing slash) creates an empty folder
         if key.endswith("/"):
-            target.mkdir(parents=True, exist_ok=True)
-            # Record in DB as directory
-            if db.get_pool() is not None:
-                await db.upsert_file(
-                    path=str(target.relative_to(get_storage())),
-                    filename=target.name or "storage",
-                    extension=None,
-                    size=0,
-                    checksum="",
-                    is_dir=True,
-                    modified_at=datetime.now(tz=timezone.utc),
+            try:
+                await _storage_service(request).make_folder(key, parents=True)
+            except InvalidPath:
+                return Response(status_code=403)
+            except (AlreadyExists, NotAFolder):
+                return Response(
+                    content=build_error("InvalidRequest", "A file is in the way of this folder", key),
+                    status_code=409,
+                    media_type="application/xml",
                 )
-            invalidate_listing_cache(str(target.relative_to(get_storage())))
             return Response(status_code=200, headers={"ETag": '""'})
+
+        # Only a directory marker may name the root; a file upload must not replace it
+        target = safe_path(key, allow_root=False)
 
         # Regular file upload
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -409,71 +413,43 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
         )
 
 
-async def _copy_object(dst_key: str, request: Request) -> Response:
+async def _copy_object(dst_key: str, request: Request, storage: StorageService) -> Response:
     """Handle CopyObject: PUT with x-amz-copy-source header."""
     copy_source = urllib.parse.unquote(request.headers["x-amz-copy-source"])
     src_key = copy_source.lstrip("/")
     if src_key.startswith("storage/"):
         src_key = src_key[len("storage/"):]
 
-    src = safe_path(src_key, allow_root=False)
-    dst = safe_path(dst_key, allow_root=False)
+    # rclone keeps the source's modification time in x-amz-meta-mtime (Unix seconds)
+    mtime_raw = request.headers.get("x-amz-meta-mtime")
+    modified_at = datetime.fromtimestamp(float(mtime_raw), tz=timezone.utc) if mtime_raw else None
 
-    if not src.exists():
+    try:
+        copied = await storage.copy(
+            src_key, dst_key, overwrite=True, only="file", modified_at=modified_at,
+            replace_folders=False,  # an object key must never wipe a folder
+        )
+    except NotFound:
         return Response(
             content=build_error("NoSuchKey", "The source key does not exist", src_key),
             status_code=404,
             media_type="application/xml",
         )
-
-    same_file = src.resolve() == dst.resolve()
-    if not same_file:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(src), str(dst))
-
-    mtime_raw = request.headers.get("x-amz-meta-mtime")
-    if mtime_raw:
-        mtime = datetime.fromtimestamp(float(mtime_raw), tz=timezone.utc)
-        mtime_ts = mtime.timestamp()
-        os.utime(dst, (mtime_ts, mtime_ts))
-    else:
-        mtime = datetime.fromtimestamp(dst.stat().st_mtime, tz=timezone.utc)
-
-    if same_file:
-        row = await db.get_file_row(str(dst.relative_to(get_storage())))
-        md5 = row["md5"] if row and row.get("md5") else hashlib.md5(dst.read_bytes()).hexdigest()
-        checksum = row.get("checksum", "") if row else ""
-    else:
-        h_sha256 = hashlib.sha256()
-        h_md5 = hashlib.md5()
-        with open(dst, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                h_sha256.update(chunk)
-                h_md5.update(chunk)
-        md5 = h_md5.hexdigest()
-        checksum = h_sha256.hexdigest()
-
-    if db.get_pool() is not None:
-        rel = str(dst.relative_to(get_storage()))
-        await db.upsert_file(
-            path=rel,
-            filename=dst.name,
-            extension=dst.suffix.lstrip(".").lower(),
-            size=dst.stat().st_size,
-            checksum=checksum,
-            is_dir=False,
-            modified_at=mtime,
-            md5=md5,
+    except IsAFolder as e:
+        return Response(
+            content=build_error("InvalidRequest", "A folder cannot be copied or replaced", e.path),
+            status_code=400,
+            media_type="application/xml",
         )
-        invalidate_listing_cache(rel)
+    except InvalidPath:
+        return Response(status_code=403)
 
     logger.info(
-        "S3 CopyObject [%02d:%02d:%02d]: %s -> %s (mtime=%s)",
-        mtime.hour, mtime.minute, mtime.second, src_key, dst_key, mtime_raw,
+        "S3 CopyObject: %s -> %s (mtime=%s)", src_key, dst_key, mtime_raw,
     )
 
     return Response(
-        content=build_copy_object(md5, mtime),
+        content=build_copy_object(copied.md5, copied.modified_at),
         status_code=200,
         media_type="application/xml",
     )
@@ -566,50 +542,22 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
         # Abort multipart upload
         return await _abort_multipart(key, upload_id)
 
-    # Delete file
+    # Delete a file, or a folder with everything in it. S3 returns 204 even when
+    # nothing is there, and a stale index row goes too.
     try:
-        target = safe_path(key)
-
-        # "", "." or "d/.." would otherwise rmtree the whole storage
-        if target == get_storage().resolve():
-            return Response(
-                content=build_error("InvalidArgument", "Cannot delete the bucket root", key),
-                status_code=400,
-                media_type="application/xml",
-            )
-
-        if target.is_dir():
-            # Delete directory recursively, with its thumbnails
-            rel = str(target.relative_to(get_storage()))
-            await remove_directory(target, rel)
-            if db.get_pool() is not None:
-                try:
-                    await db.delete_directory_rows(rel)
-                except Exception:
-                    pass
-        else:
-            # Delete file. S3 returns 204 even if it doesn't exist, and a stale row must go too
-            target.unlink(missing_ok=True)
-            if db.get_pool() is not None:
-                try:
-                    rel = str(target.relative_to(get_storage()))
-                    await db.delete_file_row(rel)
-                except Exception:
-                    pass
-
-        # Invalidate cache
-        try:
-            rel = str(target.relative_to(get_storage()))
-            invalidate_listing_cache(rel)
-        except Exception:
-            pass
-
-        return Response(status_code=204)
-    except HTTPException as e:
-        return Response(status_code=e.status_code)
+        await _storage_service(request).delete(key, missing_ok=True)
+    except RootNotAllowed:
+        return Response(
+            content=build_error("InvalidArgument", "Cannot delete the bucket root", key),
+            status_code=400,
+            media_type="application/xml",
+        )
+    except InvalidPath:
+        return Response(status_code=403)
     except Exception as e:
         logger.error("S3 DELETE error: %s", e, exc_info=True)
         return Response(status_code=500)
+    return Response(status_code=204)
 
 
 # ─── Multipart Upload ──────────────────────────────────────────────────────
@@ -1060,6 +1008,12 @@ async def _list_parts(key: str, upload_id: str) -> Response:
             media_type="application/xml",
             status_code=500,
         )
+
+
+def _storage_service(request: Request) -> StorageService:
+    """The app's StorageService; the server's own when the handler is called without an app."""
+    app = request.scope.get("app")
+    return app.state.container.storage if app is not None else default_container.storage
 
 
 def _continuation_token(key: str) -> str:

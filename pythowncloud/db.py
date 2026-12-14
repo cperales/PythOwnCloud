@@ -155,9 +155,43 @@ async def delete_directory_rows(path: str) -> None:
     """Delete a directory record and all descendants."""
     if _conn is None:
         return
+    # Compares with substr, not LIKE, so _ and % in folder names are not wildcards
+    # (deleting "a_b" must not delete "axb/...").
+    base = path + "/"
     await _conn.execute(
-        "DELETE FROM files WHERE path = ? OR path LIKE ?",
-        (path, path + "/%"),
+        "DELETE FROM files WHERE path = ? OR substr(path, 1, length(?)) = ?",
+        (path, base, base),
+    )
+    await _conn.commit()
+
+
+async def copy_rows(source_prefix: str, dest_prefix: str) -> None:
+    """Copy every row under source_prefix (not the source row itself) to dest_prefix.
+
+    The copies keep their checksums: copying files does not change their contents.
+    """
+    if _conn is None:
+        return
+    base = source_prefix + "/"
+    await _conn.execute(
+        """
+        INSERT INTO files (path, filename, extension, size, checksum, is_dir, author,
+                           modified_at, scanned_at, md5)
+        SELECT ? || substr(path, length(?) + 1), filename, extension, size, checksum,
+               is_dir, author, modified_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), md5
+        FROM files
+        WHERE substr(path, 1, length(?)) = ?
+        ON CONFLICT (path) DO UPDATE
+            SET filename    = excluded.filename,
+                extension   = excluded.extension,
+                size        = excluded.size,
+                checksum    = excluded.checksum,
+                is_dir      = excluded.is_dir,
+                modified_at = excluded.modified_at,
+                scanned_at  = excluded.scanned_at,
+                md5         = excluded.md5
+        """,
+        (dest_prefix + "/", base, base, base),
     )
     await _conn.commit()
 

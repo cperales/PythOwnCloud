@@ -1,7 +1,7 @@
 """Listing cache access for the routers' mutation paths.
 
 The cache itself is the server container's ListingCache. These helpers stay
-until uploads, deletes and moves become services that invalidate it themselves.
+until uploads (and the scan) become services that invalidate it themselves.
 """
 from pythowncloud.infrastructure.container import default_container
 
