@@ -1,11 +1,12 @@
 """FileIndex adapter over the SQLite ``files`` table (``pythowncloud.db``)."""
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Collection
 
 import pythowncloud.db as db
-from pythowncloud.domain.entities import Entry, Folder, FolderListing, StoredFile
+from pythowncloud.domain.entities import Entry, Folder, FolderListing, IndexRecord, StoredFile
 
 
 def parse_timestamp(value: str | datetime) -> datetime:
@@ -61,6 +62,20 @@ class SqliteFileIndex:
             rows = rows[:limit]  # db.list_all_under fetches one extra row
         return [row_to_entry(row) for row in rows]
 
+    async def search(
+        self,
+        q: str | None = None,
+        extension: str | None = None,
+        modified_after: datetime | None = None,
+        modified_before: datetime | None = None,
+        limit: int = 100,
+    ) -> list[IndexRecord]:
+        rows = await db.search_files(q, extension, modified_after, modified_before, limit)
+        return [IndexRecord(**{f.name: row[f.name] for f in fields(IndexRecord)}) for row in rows]
+
+    async def paths(self) -> list[str]:
+        return await db.all_paths()
+
     async def upsert(self, entry: Entry) -> None:
         if entry.is_dir:
             await db.upsert_file(
@@ -77,6 +92,9 @@ class SqliteFileIndex:
     async def delete(self, path: str) -> None:
         # The row itself and every row under it
         await db.delete_directory_rows(path)
+
+    async def remove(self, paths: Collection[str]) -> int:
+        return await db.delete_paths(paths)
 
     async def move(self, source: str, dest: str) -> None:
         # The row itself and every row under it

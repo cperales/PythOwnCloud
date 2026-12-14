@@ -7,6 +7,7 @@ from pathlib import Path
 from pythowncloud.application.services import (
     ListingService,
     MultipartService,
+    ReconcileService,
     StorageService,
     UploadService,
 )
@@ -16,6 +17,7 @@ from pythowncloud.domain.repositories import (
     ListingCache,
     MultipartStore,
     Staging,
+    Thumbnails,
 )
 from pythowncloud.infrastructure.events.bus import InProcessEventBus, Subscriber
 from pythowncloud.infrastructure.events.listing_cache import listing_cache_subscriber
@@ -31,6 +33,7 @@ class Container:
     storage: StorageService
     uploads: UploadService
     multipart: MultipartService
+    reconcile: ReconcileService
 
     @classmethod
     def build(
@@ -40,6 +43,7 @@ class Container:
         listing_cache: ListingCache,
         staging: Staging,
         multipart_store: MultipartStore,
+        thumbnails: Thumbnails,
         subscribers: tuple[Subscriber, ...] = (),
     ) -> "Container":
         """Wire the services. The listing cache always follows the events;
@@ -58,6 +62,7 @@ class Container:
             storage=StorageService(index, blobs, events),
             uploads=uploads,
             multipart=MultipartService(multipart_store, uploads),
+            reconcile=ReconcileService(index, blobs, thumbnails, events),
         )
 
 
@@ -68,6 +73,7 @@ def build_default_container() -> Container:
     from pythowncloud.infrastructure.repositories.local_disk import LocalDiskBlobStore
     from pythowncloud.infrastructure.repositories.local_multipart import LocalMultipartStore
     from pythowncloud.infrastructure.repositories.local_staging import LocalStaging
+    from pythowncloud.infrastructure.repositories.local_thumbnails import LocalThumbnails
     from pythowncloud.infrastructure.repositories.sqlite_index import SqliteFileIndex
     from pythowncloud.infrastructure.repositories.ttl_cache import TTLListingCache
 
@@ -77,6 +83,7 @@ def build_default_container() -> Container:
         listing_cache=TTLListingCache(maxsize=256, ttl=30),
         staging=LocalStaging(),
         multipart_store=LocalMultipartStore(),
+        thumbnails=LocalThumbnails(),
         subscribers=(thumbnail_subscriber,),
     )
 

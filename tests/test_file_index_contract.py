@@ -154,3 +154,44 @@ def test_copy_tree_keeps_checksums(check):
     assert copy.path == "backup/a.txt"
     assert (copy.checksum, copy.md5, copy.size) == (original.checksum, original.md5, original.size)
     assert folder_row is None  # the folder's own row is the caller's job
+
+
+# ─── Search, all paths, exact removal ───────────────────────────────────────
+
+
+def test_search_by_name_extension_and_date(check):
+    async def go(index):
+        async def found(**filters):
+            return sorted(r.path for r in await index.search(**filters))
+        return (
+            await found(),
+            await found(q="C.TX"),
+            await found(extension=".TXT", q="a"),
+            await found(modified_after=T0 + timedelta(hours=1)),
+            await found(modified_before=T0, q="docs"),
+        )
+    everything, by_name, by_extension, after, before = check(go)
+    assert everything == ["a/b/c.txt", "a_b/x.txt", "b.txt", "docs", "docs/a.txt"]
+    assert by_name == ["a/b/c.txt"]
+    assert by_extension == ["docs/a.txt"]
+    assert after == ["a/b/c.txt"]
+    assert before == ["docs"]
+
+
+def test_search_is_newest_first_and_limited(check):
+    [newest] = check(lambda index: index.search(limit=1))
+    assert (newest.path, newest.filename, newest.is_dir) == ("a/b/c.txt", "c.txt", 0)
+    assert newest.modified_at == (T0 + timedelta(hours=2)).isoformat()
+
+
+def test_paths(check):
+    assert sorted(check(lambda index: index.paths())) == sorted(e.path for e in ENTRIES)
+
+
+def test_remove_takes_exactly_those_entries(check):
+    async def go(index):
+        removed = await index.remove(["docs", "b.txt", "missing"])
+        return removed, sorted(await index.paths()), await index.remove([])
+    removed, paths, none = check(go)
+    assert (removed, none) == (2, 0)
+    assert paths == ["a/b/c.txt", "a_b/x.txt", "docs/a.txt"]  # what was in docs stays

@@ -38,4 +38,9 @@ class FileStored:
     path: str
 
 
-Event = FolderCreated | EntryDeleted | EntryMoved | EntryCopied | FileStored
+@dataclass(frozen=True, slots=True)
+class IndexReconciled:
+    """A scan brought the index in line with storage: anything may have changed."""
+
+
+Event = FolderCreated | EntryDeleted | EntryMoved | EntryCopied | FileStored | IndexReconciled

@@ -1,11 +1,13 @@
 """API search and scan endpoints."""
 import logging
+from dataclasses import asdict
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from pythowncloud.auth import verify_api_key
-import pythowncloud.db as db
+from pythowncloud.domain.repositories import FileIndex
+from pythowncloud.infrastructure.handlers.dependencies import get_index
 import pythowncloud.scanner as scanner
 
 logger = logging.getLogger(__name__)
@@ -25,23 +27,24 @@ async def search_files(
     modified_before: datetime | None = None,
     limit: int = 100,
     _key: str = Depends(verify_api_key),
+    index: FileIndex = Depends(get_index),
 ):
-    if db.get_pool() is None:
+    if not index.available:
         raise HTTPException(status_code=503, detail="Database not configured")
-    results = await db.search_files(q, extension, modified_after, modified_before, limit)
-    return {"results": results, "total": len(results)}
+    results = await index.search(q, extension, modified_after, modified_before, limit)
+    return {"results": [asdict(r) for r in results], "total": len(results)}
 
 
 @router.post("/api/scan")
 async def trigger_scan(
-    request: Request,
     background_tasks: BackgroundTasks,
     _key: str = Depends(verify_api_key),
+    index: FileIndex = Depends(get_index),
 ):
     global _scan_running
     if _scan_running:
         raise HTTPException(status_code=409, detail="Scan already in progress")
-    if db.get_pool() is None:
+    if not index.available:
         raise HTTPException(status_code=503, detail="Database not configured")
 
     _scan_running = True
@@ -60,7 +63,6 @@ async def trigger_scan(
                 "result": result,
             }
         finally:
-            request.app.state.container.listing_cache.clear()
             _scan_running = False
 
     background_tasks.add_task(_run_and_clear)

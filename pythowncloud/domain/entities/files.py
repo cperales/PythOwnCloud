@@ -44,6 +44,28 @@ Entry = StoredFile | Folder
 
 
 @dataclass(frozen=True, slots=True)
+class IndexRecord:
+    """An index entry with everything stored about it, as a search returns it.
+
+    The fields keep their stored form (timestamps as text, ``is_dir`` as 0 or
+    1): the search API sends them as they are.
+    """
+
+    id: int | None
+    path: str
+    filename: str
+    extension: str | None
+    size: int
+    checksum: str
+    is_dir: int
+    author: str
+    created_at: str
+    modified_at: str
+    scanned_at: str
+    md5: str
+
+
+@dataclass(frozen=True, slots=True)
 class FolderListing:
     """The direct children of a folder: folders and files, each sorted by name."""
 

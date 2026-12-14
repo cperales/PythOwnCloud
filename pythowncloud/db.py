@@ -9,7 +9,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 import aiosqlite
 
@@ -351,24 +351,24 @@ async def search_files(
     return [dict(r) for r in rows]
 
 
-async def delete_files_not_in(existing_paths: list[str]) -> int:
-    """Delete DB rows whose paths are not in the given list. Returns count deleted."""
+async def all_paths() -> list[str]:
+    """Return the path of every row."""
     if _conn is None:
+        return []
+    cursor = await _conn.execute("SELECT path FROM files")
+    return [row[0] for row in await cursor.fetchall()]
+
+
+async def delete_paths(paths: Collection[str]) -> int:
+    """Delete exactly these rows. Returns count deleted."""
+    if _conn is None or not paths:
         return 0
-
-    if not existing_paths:
-        # Delete all rows if list is empty (rare, but safe)
-        cursor = await _conn.execute("DELETE FROM files")
-    else:
-        # Build WHERE clause with ? placeholders
-        placeholders = ",".join(["?" for _ in existing_paths])
-        cursor = await _conn.execute(
-            f"DELETE FROM files WHERE path NOT IN ({placeholders})",
-            existing_paths,
-        )
-
+    # executemany: one parameter per statement, so any number of paths fits
+    # (an IN list is capped by SQLite), and nothing runs in between.
+    cursor = await _conn.executemany(
+        "DELETE FROM files WHERE path = ?", [(path,) for path in paths]
+    )
     await _conn.commit()
-    # SQLite cursor.rowcount gives the number of rows affected
     return cursor.rowcount
 
 

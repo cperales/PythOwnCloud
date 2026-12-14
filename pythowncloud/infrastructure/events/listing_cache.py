@@ -6,6 +6,7 @@ from pythowncloud.domain.events import (
     Event,
     FileStored,
     FolderCreated,
+    IndexReconciled,
 )
 from pythowncloud.domain.repositories import ListingCache
 
@@ -20,4 +21,6 @@ def listing_cache_subscriber(cache: ListingCache):
                 cache.invalidate(dest)
             case EntryCopied(dest=dest):
                 cache.invalidate(dest)
+            case IndexReconciled():
+                cache.clear()
     return on_event
