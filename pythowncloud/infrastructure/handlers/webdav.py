@@ -15,7 +15,7 @@ from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.helpers import declared_content_length, safe_path
-from pythowncloud.webdav_xml import build_propfind_response
+from pythowncloud.infrastructure.schemas.webdav_xml import build_propfind_response
 from pythowncloud.application.services import ListingService, StorageService, UploadService
 from pythowncloud.domain.exceptions import (
     AlreadyExists,

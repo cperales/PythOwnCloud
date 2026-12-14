@@ -212,7 +212,7 @@ def test_parallel_hashing_indexes_the_same_rows(storage, monkeypatch):
 @pytest.fixture
 def client(storage, monkeypatch):
     import pythowncloud.main as main
-    import pythowncloud.routers.search as search
+    import pythowncloud.infrastructure.handlers.search as search
 
     async def no_startup_scan():
         return {}

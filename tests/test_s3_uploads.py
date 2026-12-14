@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect, Request
 
-import pythowncloud.routers.s3 as s3
+import pythowncloud.infrastructure.handlers.s3 as s3
 from pythowncloud.config import settings
 
 S3_ACCESS_KEY = "test-access-key"
@@ -434,13 +434,13 @@ class TestUploadVerification:
 
     def test_zero_byte_warning_only_when_replacing_data(self, client, storage, caplog):
         """The 0-byte warning fires when data is overwritten, not for new empty objects."""
-        with caplog.at_level("WARNING", logger="pythowncloud.routers.s3"):
+        with caplog.at_level("WARNING", logger="pythowncloud.infrastructure.handlers.s3"):
             assert _put(client, "/storage/verify/new-empty.bin", b"").status_code == 200
         assert "0-byte object" not in caplog.text
 
         assert _put(client, "/storage/verify/emptied.bin", b"data").status_code == 200
         caplog.clear()
-        with caplog.at_level("WARNING", logger="pythowncloud.routers.s3"):
+        with caplog.at_level("WARNING", logger="pythowncloud.infrastructure.handlers.s3"):
             assert _put(client, "/storage/verify/emptied.bin", b"").status_code == 200
         assert "replaced verify/emptied.bin (4 bytes) with 0-byte object" in caplog.text
 

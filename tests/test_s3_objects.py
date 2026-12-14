@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from pythowncloud.config import settings
-from pythowncloud.routers.s3 import delete_object
+from pythowncloud.infrastructure.handlers.s3 import delete_object
 from test_s3_uploads import S3_ACCESS_KEY, S3_SECRET_KEY, _sign
 
 

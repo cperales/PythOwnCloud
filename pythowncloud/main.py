@@ -15,8 +15,8 @@ from starlette.requests import Request
 import pythowncloud.db as db
 from pythowncloud.config import settings
 from pythowncloud.infrastructure.container import default_container
-from pythowncloud.routers import login, files, dirs, browse, search, webdav, s3
-from pythowncloud.s3_xml import build_error
+from pythowncloud.infrastructure.handlers import login, files, dirs, browse, search, webdav, s3
+from pythowncloud.infrastructure.schemas.s3_xml import build_error
 from pythowncloud.infrastructure.repositories.local_staging import periodic_upload_cleanup
 from pythowncloud.scanner import run_scan
 

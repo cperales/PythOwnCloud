@@ -45,7 +45,7 @@ from pythowncloud.config import settings
 from pythowncloud.helpers import declared_content_length, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
 from pythowncloud.s3_auth import verify_s3_auth
-from pythowncloud.s3_xml import (
+from pythowncloud.infrastructure.schemas.s3_xml import (
     build_abort_multipart,
     build_complete_multipart,
     build_copy_object,
