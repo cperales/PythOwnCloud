@@ -11,7 +11,7 @@ from typing import AsyncIterator, Collection, Iterator
 
 from pythowncloud.domain.entities import Entry, Folder, FolderListing, IndexRecord, StoredFile
 from pythowncloud.domain.exceptions import NoSuchUpload
-from pythowncloud.domain.repositories import BlobStat, UploadedPart
+from pythowncloud.domain.repositories import BlobStat, ThumbnailResult, UploadedPart
 
 
 def _now() -> datetime:
@@ -377,9 +377,9 @@ class InMemoryThumbnails:
     def wanted(self, path: str, size: int) -> bool:
         return path.lower().endswith(self.extensions) and path not in self.existing
 
-    async def generate(self, path: str) -> bool:
+    async def generate(self, path: str) -> ThumbnailResult:
         self.existing.add(path)
-        return True
+        return ThumbnailResult.MADE
 
     async def paths(self) -> list[str]:
         return sorted(self.existing)

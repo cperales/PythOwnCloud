@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import re
 import shutil
 import time
 from collections import deque
@@ -15,6 +16,7 @@ from pathlib import Path
 from cachetools import TTLCache
 
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +75,11 @@ def is_thumbable(extension: str | None) -> bool:
 
 # ─── ffmpeg execution ──────────────────────────────────────────────────────
 
-async def _ffmpeg(args: list[str]) -> int | None:
+async def _ffmpeg(args: list[str]) -> tuple[int | None, str]:
     """Run ffmpeg with semaphore-limited concurrency.
 
-    Returns ffmpeg's exit code, or None if it timed out. ffmpeg gets
+    Returns ffmpeg's exit code (None if it timed out) and its stderr. The
+    caller logs failures: it knows which file it was working on. ffmpeg gets
     settings.thumb_ffmpeg_timeout_seconds to finish: a process that runs
     longer (a broken or unusual file) is killed and reaped, so it can't hold
     a semaphore slot for good. The same happens if the caller is cancelled
@@ -97,9 +100,9 @@ async def _ffmpeg(args: list[str]) -> int | None:
             logger.warning(
                 "ffmpeg timed out after %ss, killing it: %s",
                 settings.thumb_ffmpeg_timeout_seconds,
-                args[-1],
+                _input_of(args),
             )
-            return None
+            return None, ""
         finally:
             if proc.returncode is None:
                 # Timed out or cancelled. ffmpeg may exit at that very moment:
@@ -107,20 +110,45 @@ async def _ffmpeg(args: list[str]) -> int | None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 await proc.wait()
+        stderr_text = stderr.decode(errors="replace")
         if proc.returncode != 0:
-            stderr_text = stderr.decode(errors="replace")
-            logger.debug("ffmpeg full stderr for %s:\n%s", args[-1], stderr_text)
-            logger.warning(
-                "ffmpeg failed (rc=%d): %s",
-                proc.returncode,
-                stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "(no output)",
-            )
-        return proc.returncode
+            logger.debug("ffmpeg full stderr for %s:\n%s", _input_of(args), stderr_text)
+        return proc.returncode, stderr_text
+
+
+def _input_of(args: list[str]) -> str:
+    """The file ffmpeg reads (the argument after -i)."""
+    try:
+        return args[args.index("-i") + 1]
+    except (ValueError, IndexError):
+        return "(no input)"
 
 
 async def _run_ffmpeg(args: list[str]) -> bool:
     """Run ffmpeg (see _ffmpeg). Returns True on success."""
-    return await _ffmpeg(args) == 0
+    rc, _ = await _ffmpeg(args)
+    return rc == 0
+
+
+def _has_stream(stderr: str, kind: str) -> bool:
+    """Whether ffmpeg's input report lists a stream of this kind ("Audio", "Video").
+
+    The lines look like "  Stream #0:1[0x2](und): Video: mjpeg ... (attached pic)".
+    """
+    return re.search(rf"^\s*Stream #\d+:\d+.*?: {kind}:", stderr, re.MULTILINE) is not None
+
+
+def _is_audio_without_cover(stderr: str) -> bool:
+    """ffmpeg read the file's sound but found no picture (cover art) to scale.
+
+    A file ffmpeg can't read lists no streams at all: that is a failure.
+    """
+    return _has_stream(stderr, "Audio") and not _has_stream(stderr, "Video")
+
+
+def _last_line(stderr: str) -> str:
+    lines = stderr.strip().splitlines()
+    return lines[-1] if lines else "(no output)"
 
 
 def _output_args(dest: Path) -> list[str]:
@@ -156,6 +184,13 @@ def _build_args(source: Path, dest: Path, ext: str, seek: bool = True) -> list[s
     return None
 
 
+def _is_empty(source: Path) -> bool:
+    try:
+        return source.stat().st_size == 0
+    except OSError:
+        return False  # let ffmpeg report what is wrong
+
+
 def _has_output(dest: Path) -> bool:
     try:
         return dest.stat().st_size > 0
@@ -165,25 +200,43 @@ def _has_output(dest: Path) -> bool:
 
 async def generate_thumbnail(
     source: Path, dest: Path, extension: str
-) -> bool:
-    """Generate a WebP thumbnail. Dispatches to image/video/audio strategy."""
+) -> ThumbnailResult:
+    """Generate a WebP thumbnail. Dispatches to image/video/audio strategy.
+
+    NONE when there is nothing to show (audio without cover art): that is
+    not a failure and is not logged as one. A failure logs one warning that
+    names the file.
+    """
     ext = extension.lower()
     args = _build_args(source, dest, ext)
     if args is None:
-        return False
+        return ThumbnailResult.NONE
+    if _is_empty(source):
+        # An empty file (an upload that never got its bytes) has no picture;
+        # ffmpeg would only fail with "Invalid data found when processing input"
+        logger.debug("%s is empty, no thumbnail", source)
+        return ThumbnailResult.NONE
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    rc = await _ffmpeg(args)
+    rc, stderr = await _ffmpeg(args)
     if rc == 0 and _has_output(dest):
-        return True
+        return ThumbnailResult.MADE
     if ext in VIDEO_EXTENSIONS and rc is not None:
         # Seeking past the end of a clip shorter than 1 s yields no frame
         # (ffmpeg fails and leaves an empty file): take the first frame instead.
         # Not after a timeout: that file would most likely time out again.
-        if await _run_ffmpeg(_build_args(source, dest, ext, seek=False)) and _has_output(dest):
-            return True
+        rc, stderr = await _ffmpeg(_build_args(source, dest, ext, seek=False))
+        if rc == 0 and _has_output(dest):
+            return ThumbnailResult.MADE
     dest.unlink(missing_ok=True)
-    return False
+    if ext in AUDIO_EXTENSIONS and rc is not None and _is_audio_without_cover(stderr):
+        logger.debug("No cover art in %s, no thumbnail", source)
+        return ThumbnailResult.NONE
+    if rc is not None:  # a timeout has been logged already
+        logger.warning(
+            "Thumbnail failed for %s (ffmpeg rc=%d): %s", source, rc, _last_line(stderr)
+        )
+    return ThumbnailResult.FAILED
 
 
 # ─── Burst detection ───────────────────────────────────────────────────────
@@ -273,7 +326,7 @@ async def ensure_thumbnail(rel_path: str, extension: str) -> Path | None:
         return None
 
     # Generate
-    ok = await generate_thumbnail(source, tp, extension)
+    ok = await generate_thumbnail(source, tp, extension) is ThumbnailResult.MADE
     _thumb_exists_cache[rel_path] = ok
     return tp if ok else None
 

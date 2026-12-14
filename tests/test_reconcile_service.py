@@ -13,6 +13,7 @@ import pytest
 from pythowncloud.application.services import ReconcileService
 from pythowncloud.domain.entities import Folder, StoredFile
 from pythowncloud.domain.events import IndexReconciled
+from pythowncloud.domain.repositories import ThumbnailResult
 from pythowncloud.infrastructure.repositories.memory import (
     InMemoryBlobStore,
     InMemoryFileIndex,
@@ -51,13 +52,41 @@ def test_indexes_files_and_folders_with_checksums_and_thumbnails(service):
     counts = run(service, hash_workers=2, thumb_workers=2, queue_size=1)
 
     assert counts == {
-        "scanned": 3, "updated": 3, "deleted": 0, "thumbnails": 1, "orphans": 0, "errors": 0,
+        "scanned": 3, "updated": 3, "deleted": 0, "thumbnails": 1, "thumbnail_failures": 0,
+        "orphans": 0, "errors": 0,
     }
     entries = service.index.entries
     assert entries["docs"] == Folder(path="docs", name="docs", modified_at=T0)
     assert (entries["docs/a.txt"].size, entries["docs/a.txt"].extension) == (3, "txt")
     assert len(entries["docs/a.txt"].checksum) == 64 and len(entries["docs/a.txt"].md5) == 32
     assert service.events.events == [IndexReconciled()]
+
+
+class FixedThumbnails(InMemoryThumbnails):
+    """Thumbnails whose generate() gives a set result for some paths (issue #44)."""
+
+    def __init__(self, results):
+        super().__init__()
+        self.results = results
+
+    async def generate(self, path):
+        result = self.results.get(path, ThumbnailResult.MADE)
+        if result is ThumbnailResult.MADE:
+            self.existing.add(path)
+        return result
+
+
+def test_thumbnail_failures_are_counted_apart_from_errors():
+    blobs = InMemoryBlobStore()
+    for name in ("bad.jpg", "song.jpg", "ok.jpg"):
+        blobs.add_file(name, content=name.encode(), modified_at=T0)
+    thumbs = FixedThumbnails({"bad.jpg": ThumbnailResult.FAILED, "song.jpg": ThumbnailResult.NONE})
+    service = ReconcileService(InMemoryFileIndex(), blobs, thumbs, RecordingBus())
+
+    counts = run(service)
+
+    assert (counts["thumbnails"], counts["thumbnail_failures"], counts["errors"]) == (1, 1, 0)
+    assert len(service.index.entries) == 3
 
 
 def test_unchanged_files_are_left_alone(service):

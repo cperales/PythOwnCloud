@@ -9,11 +9,13 @@ from pythowncloud.domain.repositories.ports import (
     SessionStore,
     StagedFile,
     Staging,
+    ThumbnailResult,
     Thumbnails,
     UploadedPart,
 )
 
 __all__ = [
     "BlobStat", "BlobStore", "EventPublisher", "FileIndex", "ListingCache",
-    "MultipartStore", "SessionStore", "StagedFile", "Staging", "Thumbnails", "UploadedPart",
+    "MultipartStore", "SessionStore", "StagedFile", "Staging", "ThumbnailResult", "Thumbnails",
+    "UploadedPart",
 ]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import AsyncContextManager, Collection, Iterator, Protocol
 
 from pythowncloud.domain.entities import Entry, FolderListing, IndexRecord, StoredFile
@@ -256,6 +257,14 @@ class MultipartStore(Protocol):
         ...
 
 
+class ThumbnailResult(Enum):
+    """What came of making a thumbnail."""
+
+    MADE = "made"
+    NONE = "none"  # nothing to show: audio without cover art, a type with no preview
+    FAILED = "failed"
+
+
 class Thumbnails(Protocol):
     """The preview images of files."""
 
@@ -263,8 +272,11 @@ class Thumbnails(Protocol):
         """Whether the file at path can have a thumbnail and has none yet."""
         ...
 
-    async def generate(self, path: str) -> bool:
-        """Make the thumbnail of the file at path. False when that fails."""
+    async def generate(self, path: str) -> ThumbnailResult:
+        """Make the thumbnail of the file at path.
+
+        NONE when the file has no picture to show, which is not a failure.
+        """
         ...
 
     async def paths(self) -> list[str]:

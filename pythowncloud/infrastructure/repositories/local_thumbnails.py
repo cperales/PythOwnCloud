@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 
 
 def _extension(path: str) -> str:
@@ -23,10 +24,10 @@ class LocalThumbnails:
         return (
             thumbnails.is_thumbable(_extension(path))
             and not thumbnails.thumbnail_exists(path)
-            and size <= settings.thumb_max_source_bytes
+            and 0 < size <= settings.thumb_max_source_bytes
         )
 
-    async def generate(self, path: str) -> bool:
+    async def generate(self, path: str) -> ThumbnailResult:
         return await thumbnails.generate_thumbnail(
             Path(settings.storage_path) / path, thumbnails.thumb_path_for(path), _extension(path)
         )

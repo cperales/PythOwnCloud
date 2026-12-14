@@ -18,6 +18,7 @@ import pythowncloud.db as db
 import pythowncloud.scanner as scanner
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 from pythowncloud.infrastructure.repositories import local_disk
 
 API_KEY = "scanner-key"
@@ -45,9 +46,10 @@ def _make_files(root, names):
 class FakeThumbnailer:
     """Stands in for generate_thumbnail: records how many run at once."""
 
-    def __init__(self, delay=0.02, fail_on=()):
+    def __init__(self, delay=0.02, fail_on=(), results=None):
         self.delay = delay
         self.fail_on = set(fail_on)
+        self.results = results or {}  # file name -> ThumbnailResult (default MADE)
         self.running = 0
         self.peak = 0
         self.done = []
@@ -62,7 +64,7 @@ class FakeThumbnailer:
         finally:
             self.running -= 1
         self.done.append(source.name)
-        return True
+        return self.results.get(source.name, ThumbnailResult.MADE)
 
 
 def _scan(*, before=None):
@@ -158,6 +160,38 @@ def test_failing_thumbnail_is_counted_and_scan_finishes(storage, monkeypatch):
     assert "bad.jpg" in paths
 
 
+def test_thumbnail_failures_are_reported_and_nothing_to_show_is_not(storage, monkeypatch, caplog):
+    fake = FakeThumbnailer(delay=0, results={
+        "broken.jpg": ThumbnailResult.FAILED,
+        "corrupt.mp4": ThumbnailResult.FAILED,
+        "no-cover.mp3": ThumbnailResult.NONE,
+    })
+    monkeypatch.setattr(thumbnails, "generate_thumbnail", fake)
+    _make_files(storage, ["broken.jpg", "corrupt.mp4", "no-cover.mp3", "ok.jpg"])
+
+    with caplog.at_level("INFO", logger="pythowncloud.scanner"):
+        result, paths = _scan()
+
+    assert result["thumbnail_failures"] == 2
+    assert result["thumbnails_generated"] == 1
+    assert result["errors"] == 0
+    assert len(paths) == 4
+    assert "thumbs=1 thumb_failures=2 errors=0" in caplog.text
+
+
+def test_empty_files_are_not_queued_for_a_thumbnail(storage, monkeypatch):
+    fake = FakeThumbnailer(delay=0)
+    monkeypatch.setattr(thumbnails, "generate_thumbnail", fake)
+    (storage / "empty.jpg").write_bytes(b"")
+    _make_files(storage, ["photo.jpg"])
+
+    result, paths = _scan()
+
+    assert fake.done == ["photo.jpg"]
+    assert (result["thumbnails_generated"], result["thumbnail_failures"]) == (1, 0)
+    assert paths == {"empty.jpg", "photo.jpg"}
+
+
 def test_failing_entry_is_counted_and_scan_finishes(storage, monkeypatch):
     monkeypatch.setattr(thumbnails, "generate_thumbnail", FakeThumbnailer())
     monkeypatch.setattr(scanner, "_QUEUE_MAXSIZE", 2)
@@ -244,4 +278,5 @@ def test_scan_status_reports_last_scan(client, storage):
     summary = after["last_scan"]["result"]
     assert summary["scanned"] == 2
     assert summary["thumbnails_generated"] == 1
+    assert summary["thumbnail_failures"] == 0
     assert summary["errors"] == 0

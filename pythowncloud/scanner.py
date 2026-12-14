@@ -41,9 +41,10 @@ async def run_scan(container: "Container | None" = None) -> dict:
 
     duration = round(time.monotonic() - started, 1)
     logger.info(
-        "Scan complete in %.1fs: scanned=%d updated=%d deleted=%d thumbs=%d errors=%d sessions_purged=%d",
+        "Scan complete in %.1fs: scanned=%d updated=%d deleted=%d thumbs=%d thumb_failures=%d "
+        "errors=%d sessions_purged=%d",
         duration, counts["scanned"], counts["updated"], counts["deleted"],
-        counts["thumbnails"], counts["errors"], purged,
+        counts["thumbnails"], counts["thumbnail_failures"], counts["errors"], purged,
     )
     return {
         "duration_seconds": duration,
@@ -51,6 +52,7 @@ async def run_scan(container: "Container | None" = None) -> dict:
         "updated": counts["updated"],
         "deleted_from_db": counts["deleted"],
         "thumbnails_generated": counts["thumbnails"],
+        "thumbnail_failures": counts["thumbnail_failures"],
         "orphan_thumbnails_removed": counts["orphans"],
         "errors": counts["errors"],
         "sessions_purged": purged,
