@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import shutil
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ from pythowncloud.infrastructure.repositories.local_staging import (
     LocalStagedFile,
     finalize_upload_async,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _stat_of(path: Path) -> BlobStat:
@@ -68,6 +71,34 @@ class LocalDiskBlobStore:
                 yield child.name, _stat_of(child)
             except (PermissionError, FileNotFoundError):
                 continue
+
+    def walk(self) -> Iterator[str]:
+        root = self._root().resolve()
+        pending = [""]
+        while pending:
+            folder = pending.pop()
+            try:
+                with os.scandir(root / folder) as scan:
+                    children = list(scan)
+            except OSError as e:
+                if not folder:
+                    raise  # no storage at all: nothing must be taken for deleted
+                logger.warning("Cannot list %s: %s", root / folder, e)
+                continue
+            for child in children:
+                if child.name.startswith("."):
+                    continue
+                path = f"{folder}/{child.name}" if folder else child.name
+                if child.is_symlink():
+                    try:
+                        self.resolve(path)
+                    except InvalidPath:
+                        continue
+                    if not os.path.exists(child.path):
+                        continue  # dangling
+                elif child.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                yield path
 
     def canonical(self, path: str) -> str:
         rel = self.resolve(path).relative_to(self._root().resolve()).as_posix()

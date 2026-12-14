@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AsyncContextManager, Iterator, Protocol
+from typing import AsyncContextManager, Collection, Iterator, Protocol
 
-from pythowncloud.domain.entities import Entry, FolderListing, StoredFile
+from pythowncloud.domain.entities import Entry, FolderListing, IndexRecord, StoredFile
 from pythowncloud.domain.events import Event
 
 
@@ -46,6 +46,25 @@ class FileIndex(Protocol):
         """
         ...
 
+    async def search(
+        self,
+        q: str | None = None,
+        extension: str | None = None,
+        modified_after: datetime | None = None,
+        modified_before: datetime | None = None,
+        limit: int = 100,
+    ) -> list[IndexRecord]:
+        """Files and folders matching every filter given, newest first.
+
+        q is part of the name (case is ignored; the SQLite adapter also reads
+        ``%`` and ``_`` in it as wildcards), extension may carry a dot.
+        """
+        ...
+
+    async def paths(self) -> list[str]:
+        """The path of every entry."""
+        ...
+
     # Writes. While the index is not available they do nothing.
 
     async def upsert(self, entry: Entry) -> None:
@@ -54,6 +73,11 @@ class FileIndex(Protocol):
 
     async def delete(self, path: str) -> None:
         """Remove the entry at path and every entry under it."""
+        ...
+
+    async def remove(self, paths: Collection[str]) -> int:
+        """Remove exactly these entries (nothing under them), all at once.
+        Returns how many there were."""
         ...
 
     async def move(self, source: str, dest: str) -> None:
@@ -112,6 +136,15 @@ class BlobStore(Protocol):
 
     def iter_dir(self, path: str) -> Iterator[tuple[str, BlobStat]]:
         """Names and metadata of the direct children of a folder, hidden ones excluded."""
+        ...
+
+    def walk(self) -> Iterator[str]:
+        """The path of every file and folder in storage, a folder before its contents.
+
+        Hidden ones are skipped without being entered. A link to a folder is
+        listed but not entered; a link that is dangling or leads outside storage
+        is left out. Raises OSError when storage itself cannot be listed.
+        """
         ...
 
     # Changes. Callers check existence and overwrite rules first.
@@ -192,6 +225,24 @@ class MultipartStore(Protocol):
     async def discard(self, upload_id: str) -> None:
         """Forget the upload and its parts. No error when it does not exist."""
         ...
+
+
+class Thumbnails(Protocol):
+    """The preview images of files."""
+
+    def wanted(self, path: str, size: int) -> bool:
+        """Whether the file at path can have a thumbnail and has none yet."""
+        ...
+
+    async def generate(self, path: str) -> bool:
+        """Make the thumbnail of the file at path. False when that fails."""
+        ...
+
+    async def paths(self) -> list[str]:
+        """The paths of the files that have a thumbnail."""
+        ...
+
+    def remove(self, path: str) -> None: ...
 
 
 class ListingCache(Protocol):

@@ -7,9 +7,9 @@ import posixpath
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import AsyncIterator, Iterator
+from typing import AsyncIterator, Collection, Iterator
 
-from pythowncloud.domain.entities import Entry, Folder, FolderListing, StoredFile
+from pythowncloud.domain.entities import Entry, Folder, FolderListing, IndexRecord, StoredFile
 from pythowncloud.domain.exceptions import NoSuchUpload
 from pythowncloud.domain.repositories import BlobStat, UploadedPart
 
@@ -25,6 +25,21 @@ def _under(path: str, folder: str) -> str | None:
     if path.startswith(folder + "/"):
         return path[len(folder) + 1:]
     return None
+
+
+def _record(entry: Entry) -> IndexRecord:
+    """An entry as a search result. There are no ids or authors in memory."""
+    modified_at = entry.modified_at.isoformat()
+    folder = entry.is_dir
+    return IndexRecord(
+        id=None, path=entry.path, filename=entry.name,
+        extension=None if folder else entry.extension,
+        size=0 if folder else entry.size,
+        checksum="" if folder else entry.checksum,
+        is_dir=int(folder), author="admin",
+        created_at=modified_at, modified_at=modified_at, scanned_at=modified_at,
+        md5="" if folder else entry.md5,
+    )
 
 
 class InMemoryFileIndex:
@@ -85,6 +100,30 @@ class InMemoryFileIndex:
         )
         return found[:limit] if limit > 0 else found
 
+    async def search(
+        self,
+        q: str | None = None,
+        extension: str | None = None,
+        modified_after: datetime | None = None,
+        modified_before: datetime | None = None,
+        limit: int = 100,
+    ) -> list[IndexRecord]:
+        if not self.available:
+            return []
+        wanted = extension.lstrip(".").lower() if extension else None
+        found = sorted(
+            (e for e in self.entries.values()
+             if (not q or q.lower() in e.name.lower())
+             and (wanted is None or (not e.is_dir and e.extension == wanted))
+             and (modified_after is None or e.modified_at >= modified_after)
+             and (modified_before is None or e.modified_at <= modified_before)),
+            key=lambda e: e.modified_at, reverse=True,
+        )
+        return [_record(e) for e in found[:limit]]
+
+    async def paths(self) -> list[str]:
+        return list(self.entries) if self.available else []
+
     def _tree(self, path: str) -> list[str]:
         return [p for p in self.entries if p == path or _under(p, path) is not None]
 
@@ -96,6 +135,11 @@ class InMemoryFileIndex:
         if self.available:
             for p in self._tree(path):
                 del self.entries[p]
+
+    async def remove(self, paths: Collection[str]) -> int:
+        if not self.available:
+            return 0
+        return sum(self.entries.pop(p, None) is not None for p in paths)
 
     async def move(self, source: str, dest: str) -> None:
         if not self.available:
@@ -203,6 +247,16 @@ class InMemoryBlobStore:
         self.files[path] = BlobStat(is_dir=False, size=staged.size, modified_at=_now())
         self.contents[path] = bytes(staged.data)
 
+    def walk(self) -> Iterator[str]:
+        paths: set[str] = set()
+        for path in (*self.folders, *self.files):
+            parts = path.split("/")
+            for depth, part in enumerate(parts, start=1):
+                if part.startswith("."):
+                    break
+                paths.add("/".join(parts[:depth]))
+        yield from sorted(paths)
+
     def canonical(self, path: str) -> str:
         return path  # no symlinks here
 
@@ -276,3 +330,25 @@ class InMemoryMultipartStore:
 
     async def discard(self, upload_id: str) -> None:
         self.uploads.pop(upload_id, None)
+
+
+class InMemoryThumbnails:
+    """Thumbnails as a set of paths; files with these extensions can have one."""
+
+    extensions = (".jpg", ".png")
+
+    def __init__(self) -> None:
+        self.existing: set[str] = set()
+
+    def wanted(self, path: str, size: int) -> bool:
+        return path.lower().endswith(self.extensions) and path not in self.existing
+
+    async def generate(self, path: str) -> bool:
+        self.existing.add(path)
+        return True
+
+    async def paths(self) -> list[str]:
+        return sorted(self.existing)
+
+    def remove(self, path: str) -> None:
+        self.existing.discard(path)

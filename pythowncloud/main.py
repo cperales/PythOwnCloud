@@ -70,14 +70,7 @@ async def lifespan(app: FastAPI):
 
     if await db.is_empty():
         logger.info("Fresh database detected — triggering initial scan")
-        async def initial_scan():
-            try:
-                await run_scan()
-            finally:
-                # Listings cached while the scan filled the index are incomplete
-                app.state.container.listing_cache.clear()
-
-        asyncio.create_task(initial_scan())
+        asyncio.create_task(run_scan())
 
     # Ensure upload staging and thumbnail directories exist
     # (both may live on separate, faster storage via POC_TUS_UPLOAD_DIR / POC_THUMBNAILS_DIR)

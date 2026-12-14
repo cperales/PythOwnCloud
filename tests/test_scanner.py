@@ -9,6 +9,7 @@ Filesystem scanner (scanner.run_scan):
 """
 
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ import pythowncloud.db as db
 import pythowncloud.scanner as scanner
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.infrastructure.repositories import local_disk
 
 API_KEY = "scanner-key"
 
@@ -89,7 +91,7 @@ def test_indexes_files_skips_hidden_and_drops_stale(storage, monkeypatch):
     async def add_stale_row():
         await db.upsert_file(
             path="gone.txt", filename="gone.txt", extension="txt", size=1,
-            checksum="x", is_dir=False, modified_at=scanner.datetime.now(scanner.timezone.utc),
+            checksum="x", is_dir=False, modified_at=datetime.now(timezone.utc),
             md5="y",
         )
 
@@ -160,14 +162,14 @@ def test_failing_entry_is_counted_and_scan_finishes(storage, monkeypatch):
     monkeypatch.setattr(thumbnails, "generate_thumbnail", FakeThumbnailer())
     monkeypatch.setattr(scanner, "_QUEUE_MAXSIZE", 2)
     _make_files(storage, [f"f{i}.txt" for i in range(6)])
-    real = scanner._compute_checksum
+    real = local_disk._hash_file
 
-    async def flaky(path):
+    def flaky(path):
         if path.name == "f3.txt":
             raise ValueError("unreadable")
-        return await real(path)
+        return real(path)
 
-    monkeypatch.setattr(scanner, "_compute_checksum", flaky)
+    monkeypatch.setattr(local_disk, "_hash_file", flaky)
 
     result, paths = _scan()
 

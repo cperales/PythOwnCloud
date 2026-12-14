@@ -7,6 +7,11 @@ from pythowncloud.application.services import (
     StorageService,
     UploadService,
 )
+from pythowncloud.domain.repositories import FileIndex
+
+
+def get_index(request: Request) -> FileIndex:
+    return request.app.state.container.index
 
 
 def get_listing(request: Request) -> ListingService:
