@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 from pythowncloud.passwords import hash_password
 from test_s3_uploads import (
     S3_ACCESS_KEY,
@@ -56,7 +57,7 @@ def client(storage, tmp_path_factory):
     async def fake_thumbnail(source, dest, ext):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"webp")
-        return True
+        return ThumbnailResult.MADE
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(settings, "storage_path", str(storage))

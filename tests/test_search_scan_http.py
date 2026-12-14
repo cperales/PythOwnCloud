@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 from pythowncloud.infrastructure.repositories import local_disk
 
 API_KEY = "search-scan-key"
@@ -47,7 +48,7 @@ def client(storage, monkeypatch):
     async def fake_thumbnail(source, dest, ext):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"webp")
-        return True
+        return ThumbnailResult.MADE
 
     monkeypatch.setattr(settings, "api_key", API_KEY)
     monkeypatch.setattr(settings, "thumb_burst_threshold", 10_000)

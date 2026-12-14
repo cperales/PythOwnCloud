@@ -14,7 +14,9 @@ from typing import Awaitable, Callable
 
 from pythowncloud.domain.entities import Folder, StoredFile
 from pythowncloud.domain.events import IndexReconciled
-from pythowncloud.domain.repositories import BlobStore, EventPublisher, FileIndex, Thumbnails
+from pythowncloud.domain.repositories import (
+    BlobStore, EventPublisher, FileIndex, ThumbnailResult, Thumbnails,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,11 @@ class ReconcileService:
         when the scan fails, since it may have changed the index by then.
         """
         counts = dict.fromkeys(
-            ("scanned", "updated", "deleted", "thumbnails", "orphans", "errors"), 0
+            (
+                "scanned", "updated", "deleted", "thumbnails", "thumbnail_failures",
+                "orphans", "errors",
+            ),
+            0,
         )
         try:
             seen = await self._index_storage(
@@ -79,10 +85,14 @@ class ReconcileService:
             await self._index_entry(path, thumb_jobs, counts)
 
         async def make_thumbnail(path: str) -> None:
-            if await self.thumbnails.generate(path):
+            result = await self.thumbnails.generate(path)
+            if result is ThumbnailResult.MADE:
                 counts["thumbnails"] += 1
                 if counts["thumbnails"] % 50 == 0:
                     logger.info("Thumbnails: %d generated so far...", counts["thumbnails"])
+            elif result is ThumbnailResult.FAILED:
+                # The adapter has logged which file and why; NONE (nothing to show) is no failure
+                counts["thumbnail_failures"] += 1
 
         thumb_tasks = [
             asyncio.create_task(_drain(thumb_jobs, make_thumbnail, counts))

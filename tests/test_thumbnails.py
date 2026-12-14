@@ -8,6 +8,9 @@ ffmpeg thumbnail generation (issue #23):
   ("-ss" before "-i")
 - with real ffmpeg: images, videos and clips shorter than 1 s get a thumbnail;
   a broken video leaves no empty thumbnail behind
+- issue #44: audio without cover art has nothing to show (NONE, no warning),
+  audio with cover art gets a thumbnail, and a failure logs one warning that
+  names the source file
 """
 
 import asyncio
@@ -18,6 +21,7 @@ import pytest
 
 import pythowncloud.thumbnails as thumbnails
 from pythowncloud.config import settings
+from pythowncloud.domain.repositories import ThumbnailResult
 
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 
@@ -115,17 +119,22 @@ def test_ffmpeg_that_exits_at_the_deadline_is_not_an_error(monkeypatch):
     asyncio.run(go())
 
 
-def test_timed_out_video_is_not_retried(tmp_path, monkeypatch):
+def test_timed_out_video_is_not_retried(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(settings, "thumb_ffmpeg_timeout_seconds", 0.3)
     hanging = HangingFfmpeg()
     monkeypatch.setattr(thumbnails.asyncio, "create_subprocess_exec", hanging)
     dest = tmp_path / "thumbs" / "clip.mp4.webp"
 
-    ok = asyncio.run(thumbnails.generate_thumbnail(tmp_path / "clip.mp4", dest, "mp4"))
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(tmp_path / "clip.mp4", dest, "mp4"))
 
-    assert ok is False
+    assert result is ThumbnailResult.FAILED
     assert hanging.calls == 1
     assert not dest.exists()
+    # One warning, naming the source rather than the thumbnail being written
+    [warning] = [r.getMessage() for r in caplog.records]
+    assert "timed out" in warning
+    assert str(tmp_path / "clip.mp4") in warning and ".webp" not in warning
 
 
 # ─── Arguments ─────────────────────────────────────────────────────────────
@@ -169,13 +178,17 @@ def _make_video(path, seconds):
 
 @needs_ffmpeg
 @pytest.mark.parametrize("seconds", [0.5, 3])
-def test_video_gets_a_thumbnail(tmp_path, seconds):
+def test_video_gets_a_thumbnail(tmp_path, seconds, caplog):
     source = tmp_path / "clip.mp4"
     _make_video(source, seconds)
     dest = tmp_path / "thumbs" / "clip.mp4.webp"
 
-    assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "mp4")) is True
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(source, dest, "mp4"))
+
+    assert result is ThumbnailResult.MADE
     assert dest.stat().st_size > 0
+    assert caplog.records == []  # a short clip's first, seeking try is no failure
 
 
 @needs_ffmpeg
@@ -188,15 +201,95 @@ def test_image_gets_a_thumbnail(tmp_path):
     )
     dest = tmp_path / "thumbs" / "photo.png.webp"
 
-    assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "png")) is True
+    assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "png")) is ThumbnailResult.MADE
     assert dest.stat().st_size > 0
 
 
 @needs_ffmpeg
-def test_broken_video_leaves_no_thumbnail(tmp_path):
+def test_broken_video_leaves_no_thumbnail_and_names_the_file(tmp_path, caplog):
     source = tmp_path / "broken.mp4"
     source.write_bytes(b"not a video" * 100)
     dest = tmp_path / "thumbs" / "broken.mp4.webp"
 
-    assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "mp4")) is False
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(source, dest, "mp4"))
+
+    assert result is ThumbnailResult.FAILED
     assert not dest.exists()
+    [warning] = [r.getMessage() for r in caplog.records]  # one for both tries
+    assert warning.startswith(f"Thumbnail failed for {source} (ffmpeg rc=")
+
+
+def _make_flac(path, cover=None):
+    """A 1 s FLAC (encoder built into ffmpeg), with cover as its attached picture."""
+    picture = (
+        ["-i", str(cover), "-map", "0", "-map", "1", "-c:v", "png",
+         "-disposition:v", "attached_pic"]
+        if cover else []
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+         *picture, "-c:a", "flac", "-y", str(path)],
+        check=True,
+    )
+
+
+@needs_ffmpeg
+def test_audio_without_cover_art_has_nothing_to_show(tmp_path, caplog):
+    source = tmp_path / "song.flac"
+    _make_flac(source)
+    dest = tmp_path / "thumbs" / "song.flac.webp"
+
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(source, dest, "flac"))
+
+    assert result is ThumbnailResult.NONE
+    assert not dest.exists()
+    assert caplog.records == []
+
+
+@needs_ffmpeg
+def test_audio_with_cover_art_gets_a_thumbnail(tmp_path):
+    cover = tmp_path / "cover.png"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x160",
+         "-frames:v", "1", "-y", str(cover)],
+        check=True,
+    )
+    source = tmp_path / "song.flac"
+    _make_flac(source, cover=cover)
+    dest = tmp_path / "thumbs" / "song.flac.webp"
+
+    assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "flac")) is ThumbnailResult.MADE
+    assert dest.stat().st_size > 0
+
+
+@needs_ffmpeg
+def test_broken_audio_is_a_failure(tmp_path, caplog):
+    """No streams at all is a failure, not "no cover art" (ffmpeg can't read it)."""
+    source = tmp_path / "broken.mp3"
+    source.write_bytes(b"not audio" * 100)
+    dest = tmp_path / "thumbs" / "broken.mp3.webp"
+
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(source, dest, "mp3"))
+
+    assert result is ThumbnailResult.FAILED
+    assert str(source) in caplog.text
+
+
+AUDIO_LINE = "  Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s"
+
+
+@pytest.mark.parametrize(
+    ("streams", "expected"),
+    [
+        ([AUDIO_LINE], True),
+        ([AUDIO_LINE, "  Stream #0:1[0x2](und): Video: mjpeg (Baseline), yuvj420p, 600x600 (attached pic)"], False),
+        ([AUDIO_LINE, "  Stream #0:1: Video: png, rgb24(pc), 160x160, 90k tbr (attached pic)"], False),
+        ([], False),  # unreadable: "Invalid data found when processing input"
+    ],
+)
+def test_audio_without_cover_detection(streams, expected):
+    report = "\n".join(["Input #0, mp3, from 'x':", *streams, "Error opening output files"])
+    assert thumbnails._is_audio_without_cover(report) is expected
