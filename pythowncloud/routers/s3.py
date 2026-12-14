@@ -22,6 +22,7 @@ from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.application.services import MultipartService, StorageService, UploadService
+from pythowncloud.domain.entities import StoredFile
 from pythowncloud.domain.exceptions import (
     AlreadyExists,
     InvalidPath,
@@ -395,6 +396,26 @@ async def _copy_object(dst_key: str, request: Request, storage: StorageService) 
     )
 
 
+async def _object_etag(request: Request, key: str) -> str:
+    """The ETag GetObject and HeadObject send: the indexed MD5, as ListObjects reports it.
+
+    Clients compare a 32-hex ETag with the MD5 of what they download. When the
+    index has no MD5 for the file as it is now (changed on disk since the last
+    scan), send one that can't be taken for an MD5.
+    """
+    container = request.app.state.container
+    path = container.blobs.canonical(key.lstrip("/"))
+    stat = await container.blobs.stat(path)
+    try:
+        entry = await container.index.get(path)
+    except Exception:
+        logger.warning("Index lookup of %s failed", path, exc_info=True)
+        entry = None
+    if isinstance(entry, StoredFile) and entry.md5 and entry.describes(stat.size, stat.modified_at):
+        return f'"{entry.md5}"'
+    return f'"{stat.size:x}-{int(stat.modified_at.timestamp() * 1_000_000):x}"'
+
+
 @router.get("/storage/{key:path}")
 async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_auth)):
     """
@@ -424,7 +445,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                 media_type="application/xml",
                 status_code=400,
             )
-        return DisconnectAwareFileResponse(target)
+        return DisconnectAwareFileResponse(target, headers={"ETag": await _object_etag(request, key)})
     except HTTPException as e:
         return Response(
             content=build_error("AccessDenied", str(e.detail), key=key),
@@ -441,7 +462,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
 
 @router.head("/storage/{key:path}")
-async def head_object(key: str, _auth: str = Depends(verify_s3_auth)):
+async def head_object(key: str, request: Request, _auth: str = Depends(verify_s3_auth)):
     """HEAD /storage/{key} — Get file metadata."""
     try:
         target = safe_path(key)
@@ -454,6 +475,7 @@ async def head_object(key: str, _auth: str = Depends(verify_s3_auth)):
         return Response(
             status_code=200,
             headers={
+                "ETag": await _object_etag(request, key),
                 "Content-Length": str(stat.st_size),
                 "Last-Modified": datetime.fromtimestamp(
                     stat.st_mtime, tz=timezone.utc

@@ -17,6 +17,8 @@ file handle is closed straight away: with anyio 4, a cancelled scope skips
 Always serve files through this class, never through a bare ``FileResponse``.
 """
 import logging
+import os
+from email.utils import formatdate
 
 import anyio
 from starlette.responses import FileResponse
@@ -31,6 +33,14 @@ class ClientDisconnected(OSError):
 
 class DisconnectAwareFileResponse(FileResponse):
     """A ``FileResponse`` that stops reading the file as soon as the client disconnects."""
+
+    def _should_use_range(self, http_if_range: str, stat_result: os.stat_result) -> bool:
+        # Starlette compares If-Range with the ETag it would have made itself;
+        # a caller may have sent its own (S3 sends the MD5).
+        return http_if_range in (
+            self.headers.get("etag"),
+            formatdate(stat_result.st_mtime, usegmt=True),
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

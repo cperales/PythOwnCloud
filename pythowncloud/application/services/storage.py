@@ -243,8 +243,7 @@ class StorageService:
         if (
             isinstance(known, StoredFile)
             and known.checksum and known.md5
-            and known.size == src_stat.size
-            and known.modified_at == src_stat.modified_at
+            and known.describes(src_stat.size, src_stat.modified_at)
         ):
             return known.checksum, known.md5
         return await self.blobs.hash(dst)

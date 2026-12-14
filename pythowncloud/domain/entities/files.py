@@ -18,6 +18,10 @@ class StoredFile:
     md5: str = ""       # MD5 hex (S3 ETag), "" when unknown
     extension: str | None = None  # lower case, without the dot
 
+    def describes(self, size: int, modified_at: datetime) -> bool:
+        """Whether this entry, and so its checksums, is of a file with this size and time."""
+        return self.size == size and self.modified_at == modified_at
+
     @property
     def is_dir(self) -> bool:
         return False

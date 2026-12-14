@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import threading
 from datetime import datetime, timezone
 
@@ -176,6 +177,48 @@ def test_bad_part_number_is_invalid_argument(client, number):
     response = _put(client, "/storage/numbers.bin", b"x", [("partNumber", number), ("uploadId", upload_id)])
 
     assert response.status_code == 400 and "<Code>InvalidArgument</Code>" in response.text
+
+
+def _object(client, method, path, extra=None):
+    url, headers = _sign(method, f"/storage/{path}")
+    return client.request(method, url, headers={**headers, **(extra or {})})
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_download_etag_is_the_md5_of_the_listing(client, protocol):
+    """rclone compares the ETag of a download with the MD5 of what arrived."""
+    body = f"download me, {protocol}".encode()
+    path = f"etag/{protocol}.txt"
+    assert PROTOCOLS[protocol](client, path, body).status_code in (200, 201)
+    md5 = hashlib.md5(body).hexdigest()
+    expected = f'"{md5}-1"' if protocol == "multipart" else f'"{md5}"'
+
+    get, head = _object(client, "GET", path), _object(client, "HEAD", path)
+
+    assert get.content == body
+    assert get.headers["ETag"] == head.headers["ETag"] == expected
+
+
+def test_download_etag_of_a_file_changed_on_disk_is_not_an_md5(client, storage):
+    assert _s3(client, "etag/edited.txt", b"before").status_code == 200
+    (storage / "etag" / "edited.txt").write_bytes(b"edited outside the app")
+
+    get, head = _object(client, "GET", "etag/edited.txt"), _object(client, "HEAD", "etag/edited.txt")
+
+    assert get.content == b"edited outside the app"
+    assert get.headers["ETag"] == head.headers["ETag"]
+    assert not re.fullmatch(r'"[0-9a-f]{32}"', get.headers["ETag"])
+
+
+def test_download_resumes_with_if_range(client):
+    assert _s3(client, "etag/resume.bin", b"0123456789").status_code == 200
+    etag = _object(client, "GET", "etag/resume.bin").headers["ETag"]
+
+    resumed = _object(client, "GET", "etag/resume.bin", {"Range": "bytes=4-", "If-Range": etag})
+    changed = _object(client, "GET", "etag/resume.bin", {"Range": "bytes=4-", "If-Range": '"other"'})
+
+    assert resumed.status_code == 206 and resumed.content == b"456789"
+    assert changed.status_code == 200 and changed.content == b"0123456789"
 
 
 def test_upload_id_cannot_reach_other_files(client, storage):
