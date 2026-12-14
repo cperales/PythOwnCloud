@@ -125,7 +125,7 @@ class TestParseRawQuery:
 class TestS3SignatureV4:
     """Test S3 Signature V4 verification with special characters."""
 
-    def _build_s3_request(self, client, path: str, query_string: str = "", method: str = "GET"):
+    def _build_s3_request(self, client, path: str, query_string: str = "", method: str = "GET", follow_redirects: bool = True):
         """
         Build and sign an S3 ListObjectsV2 request using AWS Signature V4.
         Returns the response from the server.
@@ -202,13 +202,15 @@ class TestS3SignatureV4:
             "x-amz-content-sha256": payload_hash,
         }
 
-        response = client.get(url, headers=headers)
+        response = client.get(url, headers=headers, follow_redirects=follow_redirects)
         return response
 
     def test_list_bucket_succeeds(self, client):
         """Test a simple ListBuckets request."""
-        response = self._build_s3_request(client, "/", method="GET")
+        response = self._build_s3_request(client, "/", method="GET", follow_redirects=False)
         assert response.status_code == 200
+        assert "ListAllMyBucketsResult" in response.text
+        assert "<Name>storage</Name>" in response.text
 
     def test_list_objects_v2_without_params(self, client):
         """Test ListObjectsV2 without any query params."""

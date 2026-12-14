@@ -2,12 +2,15 @@
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, Cookie, Depends, Form, Request
+from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from pythowncloud.config import settings
 from pythowncloud.auth import verify_password, create_session
+from pythowncloud.s3_auth import is_s3_request, verify_s3_auth
+from pythowncloud.infrastructure.schemas.s3_xml import build_error
+from pythowncloud.infrastructure.handlers.s3 import list_buckets_response
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +21,19 @@ router = APIRouter()
 
 
 @router.get("/", include_in_schema=False)
-async def root():
-    return RedirectResponse(url="/browse/", status_code=302)
+async def root(request: Request):
+    if not is_s3_request(request):
+        return RedirectResponse(url="/browse/", status_code=302)
+    try:
+        await verify_s3_auth(request)
+    except HTTPException as exc:
+        code = exc.detail if exc.detail in ("SignatureDoesNotMatch", "InvalidAccessKeyId") else "AccessDenied"
+        return Response(
+            content=build_error(code, str(exc.detail)),
+            media_type="application/xml",
+            status_code=403,
+        )
+    return list_buckets_response()
 
 
 @router.get("/login", response_class=HTMLResponse, include_in_schema=False)

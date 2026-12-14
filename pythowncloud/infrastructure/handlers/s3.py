@@ -178,13 +178,8 @@ def _verification_failed_response(error: tuple[str, str], key: str) -> Response:
 
 # ─── List Buckets ──────────────────────────────────────────────────────────
 
-@router.get("/")
-async def list_buckets(_auth: str = Depends(verify_s3_auth)):
-    """GET / — ListBuckets (returns single hardcoded bucket 'storage').
-
-    Unreachable for now: login.router registers GET / (redirect to /browse/)
-    first, and FastAPI uses the first matching route.
-    """
+def list_buckets_response() -> Response:
+    """ListBuckets XML response (single hardcoded bucket 'storage')."""
     return Response(
         content=build_list_buckets(settings.s3_access_key),
         media_type="application/xml",
