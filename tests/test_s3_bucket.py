@@ -73,6 +73,32 @@ class TestCreateBucket:
         assert _request(client, "GET", "/storage").status_code == 200
 
 
+class TestListBuckets:
+    def test_valid_signature_returns_buckets(self, client):
+        resp = _request(client, "GET", "/", follow_redirects=False)
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("application/xml")
+        assert "ListAllMyBucketsResult" in resp.text
+        assert "<Name>storage</Name>" in resp.text
+
+    def test_invalid_signature_returns_403_xml(self, client):
+        url, headers = _sign("GET", "/")
+        headers["Authorization"] = headers["Authorization"].rsplit("Signature=", 1)[0] + "Signature=" + "0" * 64
+        resp = client.get(url, headers=headers, follow_redirects=False)
+
+        assert resp.status_code == 403
+        assert resp.headers["content-type"].startswith("application/xml")
+        assert "<Error>" in resp.text
+        assert "location" not in resp.headers
+
+    def test_no_auth_redirects_to_browse(self, client):
+        resp = client.get("/", follow_redirects=False)
+
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/browse/"
+
+
 class TestBucketRouting:
     def test_put_storage_does_not_swallow_object_uploads(self, client, storage):
         resp = _request(client, "PUT", "/storage/bucket-routing.txt", content=b"hello")

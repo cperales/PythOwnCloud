@@ -18,6 +18,11 @@ from pythowncloud.config import settings
 logger = logging.getLogger(__name__)
 
 
+def is_s3_request(request: Request) -> bool:
+    auth = request.headers.get("Authorization", "")
+    return auth.startswith("AWS4-HMAC-SHA256") or "X-Amz-Signature" in request.url.query
+
+
 def _normalize_qs_param(raw: str, plus_is_space: bool = False) -> str:
     """
     Normalize a query parameter per AWS Signature V4 / RFC 3986.

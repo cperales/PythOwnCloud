@@ -18,6 +18,7 @@ from pythowncloud.infrastructure.container import Container, default_container
 from pythowncloud.infrastructure.handlers import login, files, dirs, browse, search, webdav, s3
 from pythowncloud.infrastructure.schemas.s3_xml import build_error
 from pythowncloud.logging_config import configure_logging
+from pythowncloud.s3_auth import is_s3_request
 from pythowncloud.scanner import run_and_record, run_scan
 
 logger = logging.getLogger(__name__)
@@ -30,11 +31,10 @@ class S3RequestLoggingMiddleware(BaseHTTPMiddleware):
     """Log all requests that carry S3/AWS auth headers, regardless of path."""
 
     async def dispatch(self, request: Request, call_next):
-        auth = request.headers.get("Authorization", "")
-        has_s3_header_auth = auth.startswith("AWS4-HMAC-SHA256")
+        is_s3 = is_s3_request(request)
         has_presigned = "X-Amz-Signature" in request.url.query
 
-        if has_s3_header_auth or has_presigned:
+        if is_s3:
             # Log only non-sensitive amz headers (exclude credential/signature values)
             _SENSITIVE = {"x-amz-security-token"}
             amz_headers = {
@@ -51,7 +51,7 @@ class S3RequestLoggingMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
 
-        if (has_s3_header_auth or has_presigned) and response.status_code >= 400:
+        if is_s3 and response.status_code >= 400:
             s3_logger.warning(
                 "S3 error response: %s %s → %d  (S3 API is at /storage/...)",
                 request.method, request.url.path, response.status_code,
@@ -108,9 +108,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.exception_handler(404)
     async def not_found_handler(request: Request, _exc):
         """Return S3 XML errors for S3-authenticated requests that hit unknown paths."""
-        auth = request.headers.get("Authorization", "")
-        has_s3_auth = auth.startswith("AWS4-HMAC-SHA256") or "X-Amz-Signature" in request.url.query
-        if has_s3_auth:
+        if is_s3_request(request):
             s3_logger.warning(
                 "S3 404: %s %s — endpoint must include /storage/ (configure as http://host:8000/)",
                 request.method, request.url.path,
