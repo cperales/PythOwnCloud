@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 import pythowncloud.config as config
 import pythowncloud.thumbnails as thumbnails
-import pythowncloud.uploads as uploads
+import pythowncloud.infrastructure.repositories.local_staging as uploads
 from pythowncloud.config import Settings
 
 API_KEY = "test-secret-key-cache-dirs"

@@ -34,3 +34,29 @@ class IsAFolder(StorageError):
 
 class RootNotAllowed(InvalidPath):
     """The path names the storage root, where the operation would delete, move or overwrite it."""
+
+
+class TooLarge(StorageError):
+    """The upload is bigger than the limit."""
+
+
+class NoSuchUpload(StorageError):
+    """No multipart upload with this id is in progress. ``path`` is the id."""
+
+
+class InvalidUploadPart(StorageError):
+    """A multipart upload cannot be completed with the parts it was given.
+
+    ``reason`` is "empty" (no parts listed), "missing" (part never uploaded),
+    "etag" (its ETag differs), "file_missing" or "size" (the stored part is
+    gone or has another size) or "assembled" (the joined file has the wrong size).
+    """
+
+    def __init__(
+        self, path: str, reason: str, number: int = 0, expected: int = 0, actual: int = 0
+    ) -> None:
+        super().__init__(path, f"{reason} (part {number})")
+        self.reason = reason
+        self.number = number
+        self.expected = expected
+        self.actual = actual

@@ -11,6 +11,10 @@ from typing import Callable, Iterator
 
 from pythowncloud.domain.exceptions import InvalidPath
 from pythowncloud.domain.repositories import BlobStat
+from pythowncloud.infrastructure.repositories.local_staging import (
+    LocalStagedFile,
+    finalize_upload_async,
+)
 
 
 def _stat_of(path: Path) -> BlobStat:
@@ -65,6 +69,10 @@ class LocalDiskBlobStore:
             except (PermissionError, FileNotFoundError):
                 continue
 
+    def canonical(self, path: str) -> str:
+        rel = self.resolve(path).relative_to(self._root().resolve()).as_posix()
+        return "" if rel == "." else rel
+
     # Changes. Every blocking call runs in a worker thread, so a large delete,
     # move or copy on a slow USB disk doesn't stall the other requests.
 
@@ -103,6 +111,13 @@ class LocalDiskBlobStore:
     async def set_modified(self, path: str, modified_at: datetime) -> None:
         ts = modified_at.timestamp()
         os.utime(self.resolve(path), (ts, ts))
+
+    async def put(self, staged: LocalStagedFile, path: str) -> None:
+        full = self.resolve(path)
+        await asyncio.to_thread(staged.close)
+        full.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic on the same filesystem, a staged copy when staging is elsewhere
+        await finalize_upload_async(staged.path, full)
 
 
 def _copy_file_replacing(src: Path, dst: Path) -> None:

@@ -1,9 +1,17 @@
+"""Ports the application needs; the adapters are in infrastructure/repositories."""
 from pythowncloud.domain.repositories.ports import (
     BlobStat,
     BlobStore,
     EventPublisher,
     FileIndex,
     ListingCache,
+    MultipartStore,
+    StagedFile,
+    Staging,
+    UploadedPart,
 )
 
-__all__ = ["BlobStat", "BlobStore", "EventPublisher", "FileIndex", "ListingCache"]
+__all__ = [
+    "BlobStat", "BlobStore", "EventPublisher", "FileIndex", "ListingCache",
+    "MultipartStore", "StagedFile", "Staging", "UploadedPart",
+]

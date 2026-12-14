@@ -10,40 +10,41 @@ Implements AWS Signature V4 auth and a subset of S3 operations:
 import asyncio
 import base64
 import binascii
-import hashlib
-import json
 import logging
 import urllib.parse
-import uuid
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
-from pythowncloud.cache import invalidate_listing_cache
-from pythowncloud.application.services import StorageService
+from pythowncloud.application.services import MultipartService, StorageService, UploadService
+from pythowncloud.domain.entities import StoredFile
 from pythowncloud.domain.exceptions import (
     AlreadyExists,
     InvalidPath,
+    InvalidUploadPart,
     IsAFolder,
+    NoSuchUpload,
     NotAFolder,
     NotFound,
     RootNotAllowed,
+    StorageError,
+    TooLarge,
 )
 from pythowncloud.infrastructure.container import default_container
-from pythowncloud.infrastructure.handlers.dependencies import get_listing
+from pythowncloud.infrastructure.handlers.dependencies import (
+    get_listing,
+    get_multipart_service,
+    get_upload_service,
+)
 from pythowncloud.config import settings
-from pythowncloud.helpers import declared_content_length, get_storage, safe_path
+from pythowncloud.helpers import declared_content_length, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
-import pythowncloud.db as db
-import pythowncloud.thumbnails as thumbnails
 from pythowncloud.s3_auth import verify_s3_auth
-from pythowncloud.uploads import finalize_upload_async, new_temp_path
 from pythowncloud.s3_xml import (
     build_abort_multipart,
     build_complete_multipart,
@@ -60,16 +61,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Per-upload locks to prevent race conditions on concurrent part uploads
-_upload_locks: dict[str, asyncio.Lock] = {}
-
 # Caps parallel upload streams (PutObject + UploadPart) so bulk syncs don't starve
 # reads on a Pi 3, where Ethernet and the USB disk share one USB 2.0 bus.
 _upload_slots = asyncio.Semaphore(settings.s3_max_concurrent_uploads)
-
-# Buffer for assembling multipart uploads (the old 8 KiB reads were needlessly slow on USB 2.0)
-_CONCAT_BUFFER_SIZE = 1024 * 1024
-
 
 class UploadBusy(Exception):
     """No upload slot became free within s3_upload_queue_timeout_seconds."""
@@ -98,13 +92,6 @@ def _slow_down_response(key: str) -> Response:
         status_code=503,
         headers={"Retry-After": "5"},
     )
-
-
-def _write_and_hash(f, chunk: bytes, *hashers) -> None:
-    """Write a chunk and feed it to the hashers. Runs in a worker thread, off the event loop."""
-    f.write(chunk)
-    for h in hashers:
-        h.update(chunk)
 
 
 def _has_real_sha256(request: Request) -> bool:
@@ -189,25 +176,6 @@ def _verification_failed_response(error: tuple[str, str], key: str) -> Response:
     )
 
 
-def _concat_parts(part_files: list[Path], temp_file: Path) -> tuple[int, str, str]:
-    """Concatenate part files into temp_file. Returns (total_size, sha256_hex, md5_hex).
-
-    Blocking I/O and hashing: call through asyncio.to_thread.
-    """
-    h_sha256 = hashlib.sha256()
-    h_md5 = hashlib.md5()
-    total_size = 0
-    with open(temp_file, "wb") as f:
-        for part_file in part_files:
-            with open(part_file, "rb") as pf:
-                while chunk := pf.read(_CONCAT_BUFFER_SIZE):
-                    f.write(chunk)
-                    h_sha256.update(chunk)
-                    h_md5.update(chunk)
-                    total_size += len(chunk)
-    return total_size, h_sha256.hexdigest(), h_md5.hexdigest()
-
-
 # ─── List Buckets ──────────────────────────────────────────────────────────
 
 @router.get("/")
@@ -281,7 +249,16 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
     # Multipart part upload
     if part_number_str and upload_id:
-        return await _upload_part(key, upload_id, int(part_number_str), request)
+        if not (part_number_str.isdecimal() and 1 <= int(part_number_str) <= 10000):
+            return Response(
+                content=build_error("InvalidArgument", "partNumber must be between 1 and 10000", key),
+                media_type="application/xml",
+                status_code=400,
+            )
+        return await _upload_part(
+            key, upload_id, int(part_number_str), request,
+            get_upload_service(request), get_multipart_service(request),
+        )
 
     # Simple PUT: single-file upload
     now = datetime.now(timezone.utc)
@@ -303,100 +280,7 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                 )
             return Response(status_code=200, headers={"ETag": '""'})
 
-        # Only a directory marker may name the root; a file upload must not replace it
-        target = safe_path(key, allow_root=False)
-
-        # Regular file upload
-        target.parent.mkdir(parents=True, exist_ok=True)
-
-        size = 0
-        h_sha256 = hashlib.sha256()
-        h_md5 = hashlib.md5()
-        # Stream to a temp file: an interrupted upload must never touch an existing object
-        temp_file = new_temp_path()
-        try:
-            async with _upload_slot():
-                with open(temp_file, "wb") as f:
-                    async for chunk in request.stream():
-                        size += len(chunk)
-                        if size > settings.max_upload_bytes:
-                            return Response(
-                                content=build_error("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size", key=key),
-                                media_type="application/xml",
-                                status_code=400,
-                            )
-                        # Offload disk write and hashing to the thread pool — avoids blocking
-                        # the event loop on slow USB 2.0 / SD card storage and on the Pi's CPU
-                        # (critical for Pi 3 with concurrent uploads and streaming reads)
-                        await asyncio.to_thread(_write_and_hash, f, chunk, h_sha256, h_md5)
-
-            # Verify the received body against declared metadata
-            error = _verify_payload(request, size, h_sha256.hexdigest(), h_md5.hexdigest(), key)
-            if error:
-                return _verification_failed_response(error, key)
-
-            # Size of the object being overwritten, captured before the replace
-            previous_size = target.stat().st_size if size == 0 and target.is_file() else 0
-            await finalize_upload_async(temp_file, target)
-            # Log when a non-empty object is replaced with 0 bytes (valid S3, but rare)
-            if previous_size > 0:
-                logger.warning(
-                    "S3 PUT replaced %s (%d bytes) with 0-byte object (content-length=%s)",
-                    key, previous_size, request.headers.get("content-length"),
-                )
-        except UploadBusy:
-            return _slow_down_response(key)
-        except ClientDisconnect:
-            logger.warning("Client disconnected during S3 PUT for %s (content-sha256=%s)", key, request.headers.get("x-amz-content-sha256"))
-            return Response(
-                content=build_error("ServiceUnavailable", "Client disconnected during upload", key=key),
-                media_type="application/xml",
-                status_code=503,
-            )
-        finally:
-            temp_file.unlink(missing_ok=True)
-
-        # Record in DB
-        if db.get_pool() is not None:
-            try:
-                rel_path = str(target.relative_to(get_storage()))
-                mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-                ext = target.suffix.lstrip(".").lower() or None
-                await db.upsert_file(
-                    path=rel_path,
-                    filename=target.name,
-                    extension=ext,
-                    size=size,
-                    checksum=h_sha256.hexdigest(),
-                    is_dir=False,
-                    modified_at=mtime,
-                    md5=h_md5.hexdigest(),
-                )
-            except Exception:
-                logger.warning("DB upsert failed for S3 PUT %s", key, exc_info=True)
-
-        # Invalidate cache and generate thumbnail
-        try:
-            rel = str(target.relative_to(get_storage()))
-            invalidate_listing_cache(rel)
-            thumbnails.record_upload()
-            ext = target.suffix.lstrip(".").lower()
-            if thumbnails.is_thumbable(ext) and not thumbnails.should_defer_thumbnail():
-                try:
-                    thumbnails.invalidate_thumbnail(rel)
-                    await thumbnails.ensure_thumbnail(rel, ext)
-                except Exception:
-                    logger.warning("Thumbnail generation failed for %s", key, exc_info=True)
-            elif thumbnails.is_thumbable(ext):
-                thumbnails.invalidate_thumbnail(rel)
-        except Exception:
-            pass
-
-        # Return success with MD5 as ETag
-        return Response(
-            status_code=200,
-            headers={"ETag": f'"{h_md5.hexdigest()}"'},
-        )
+        return await _put_file(key, request, get_upload_service(request))
 
     except HTTPException as e:
         return Response(
@@ -411,6 +295,63 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
             media_type="application/xml",
             status_code=500,
         )
+
+
+async def _put_file(key: str, request: Request, uploads: UploadService) -> Response:
+    """A single-request PutObject of a file."""
+    try:
+        # Only a directory marker may name the root; a file upload must not replace it
+        await uploads.check_target(key)
+        # Stream to a staged file: an interrupted upload must never touch an existing object
+        async with uploads.staged() as staged:
+            async with _upload_slot():
+                await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
+
+            # Verify the received body against declared metadata
+            error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key)
+            if error:
+                return _verification_failed_response(error, key)
+
+            # Size of the object being overwritten, captured before the replace
+            previous_size = (await uploads.check_target(key)).replaces if staged.size == 0 else None
+            stored = await uploads.store(staged, key)
+    except UploadBusy:
+        return _slow_down_response(key)
+    except ClientDisconnect:
+        logger.warning("Client disconnected during S3 PUT for %s (content-sha256=%s)", key, request.headers.get("x-amz-content-sha256"))
+        return Response(
+            content=build_error("ServiceUnavailable", "Client disconnected during upload", key=key),
+            media_type="application/xml",
+            status_code=503,
+        )
+    except (InvalidPath, IsAFolder, NotAFolder, TooLarge) as e:
+        return _upload_error_response(e, key)
+
+    # Log when a non-empty object is replaced with 0 bytes (valid S3, but rare)
+    if previous_size:
+        logger.warning(
+            "S3 PUT replaced %s (%d bytes) with 0-byte object (content-length=%s)",
+            key, previous_size, request.headers.get("content-length"),
+        )
+    # Return success with MD5 as ETag
+    return Response(status_code=200, headers={"ETag": f'"{stored.md5}"'})
+
+
+def _upload_error_response(error: StorageError, key: str) -> Response:
+    """The S3 XML error for a refused upload."""
+    if isinstance(error, InvalidPath):
+        code, message, status = "AccessDenied", str(error), 403
+    elif isinstance(error, IsAFolder):
+        code, message, status = "InvalidRequest", "A folder cannot be replaced by an object", 400
+    elif isinstance(error, NotAFolder):
+        code, message, status = "InvalidRequest", "A file is in the way of this folder", 409
+    else:
+        code, message, status = "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size", 400
+    return Response(
+        content=build_error(code, message, key=key),
+        media_type="application/xml",
+        status_code=status,
+    )
 
 
 async def _copy_object(dst_key: str, request: Request, storage: StorageService) -> Response:
@@ -455,6 +396,26 @@ async def _copy_object(dst_key: str, request: Request, storage: StorageService) 
     )
 
 
+async def _object_etag(request: Request, key: str) -> str:
+    """The ETag GetObject and HeadObject send: the indexed MD5, as ListObjects reports it.
+
+    Clients compare a 32-hex ETag with the MD5 of what they download. When the
+    index has no MD5 for the file as it is now (changed on disk since the last
+    scan), send one that can't be taken for an MD5.
+    """
+    container = request.app.state.container
+    path = container.blobs.canonical(key.lstrip("/"))
+    stat = await container.blobs.stat(path)
+    try:
+        entry = await container.index.get(path)
+    except Exception:
+        logger.warning("Index lookup of %s failed", path, exc_info=True)
+        entry = None
+    if isinstance(entry, StoredFile) and entry.md5 and entry.describes(stat.size, stat.modified_at):
+        return f'"{entry.md5}"'
+    return f'"{stat.size:x}-{int(stat.modified_at.timestamp() * 1_000_000):x}"'
+
+
 @router.get("/storage/{key:path}")
 async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_auth)):
     """
@@ -465,7 +426,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
         # Check for multipart list-parts first
         upload_id = request.query_params.get("uploadId")
         if upload_id:
-            return await _list_parts(key, upload_id)
+            return await _list_parts(key, upload_id, get_multipart_service(request))
 
         # Check if this is bucket listing (no key or empty key)
         if not key or key == "":
@@ -484,7 +445,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                 media_type="application/xml",
                 status_code=400,
             )
-        return DisconnectAwareFileResponse(target)
+        return DisconnectAwareFileResponse(target, headers={"ETag": await _object_etag(request, key)})
     except HTTPException as e:
         return Response(
             content=build_error("AccessDenied", str(e.detail), key=key),
@@ -501,7 +462,7 @@ async def get_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
 
 @router.head("/storage/{key:path}")
-async def head_object(key: str, _auth: str = Depends(verify_s3_auth)):
+async def head_object(key: str, request: Request, _auth: str = Depends(verify_s3_auth)):
     """HEAD /storage/{key} — Get file metadata."""
     try:
         target = safe_path(key)
@@ -514,6 +475,7 @@ async def head_object(key: str, _auth: str = Depends(verify_s3_auth)):
         return Response(
             status_code=200,
             headers={
+                "ETag": await _object_etag(request, key),
                 "Content-Length": str(stat.st_size),
                 "Last-Modified": datetime.fromtimestamp(
                     stat.st_mtime, tz=timezone.utc
@@ -540,7 +502,7 @@ async def delete_object(key: str, request: Request, _auth: str = Depends(verify_
 
     if upload_id:
         # Abort multipart upload
-        return await _abort_multipart(key, upload_id)
+        return await _abort_multipart(upload_id, get_multipart_service(request))
 
     # Delete a file, or a folder with everything in it. S3 returns 204 even when
     # nothing is there, and a stale index row goes too.
@@ -577,10 +539,10 @@ async def post_object(key: str, request: Request, _auth: str = Depends(verify_s3
 
     if uploads_param == "":
         # InitiateMultipartUpload
-        return await _initiate_multipart(key)
+        return await _initiate_multipart(key, get_multipart_service(request))
     elif upload_id:
         # CompleteMultipartUpload
-        return await _complete_multipart(key, upload_id, request)
+        return await _complete_multipart(key, upload_id, request, get_multipart_service(request))
     else:
         return Response(
             content=build_error("InvalidArgument", "Invalid POST parameters"),
@@ -591,26 +553,18 @@ async def post_object(key: str, request: Request, _auth: str = Depends(verify_s3
 
 # ─── Multipart Helper Functions ────────────────────────────────────────────
 
-async def _initiate_multipart(key: str) -> Response:
+def _no_such_upload_response() -> Response:
+    return Response(
+        content=build_error("NoSuchUpload", "The specified upload does not exist."),
+        media_type="application/xml",
+        status_code=404,
+    )
+
+
+async def _initiate_multipart(key: str, multipart: MultipartService) -> Response:
     """POST ?uploads — create a new multipart upload."""
     try:
-        upload_id = f"s3-{uuid.uuid4().hex}"
-
-        # Create metadata file
-        uploads_dir = settings.tus_upload_path
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-
-        meta = {
-            "upload_id": upload_id,
-            "bucket": "storage",
-            "key": key,
-            "created_at": datetime.now(tz=timezone.utc).isoformat(),
-            "parts": {},
-        }
-
-        meta_file = uploads_dir / f"{upload_id}.meta"
-        with open(meta_file, "w") as f:
-            json.dump(meta, f)
+        upload_id = await multipart.initiate(key)
 
         logger.info(f"Initiated multipart upload {upload_id} for {key}")
 
@@ -628,55 +582,36 @@ async def _initiate_multipart(key: str) -> Response:
         )
 
 
-async def _upload_part(key: str, upload_id: str, part_number: int, request: Request) -> Response:
+async def _upload_part(
+    key: str,
+    upload_id: str,
+    part_number: int,
+    request: Request,
+    uploads: UploadService,
+    multipart: MultipartService,
+) -> Response:
     """PUT ?partNumber=N&uploadId=X — upload a part."""
     content_sha256 = request.headers.get("x-amz-content-sha256", "(none)")
     logger.info("S3 part upload: part_number=%d, upload_id=%s, content-sha256=%s", part_number, upload_id, content_sha256)
     try:
-        uploads_dir = settings.tus_upload_path
-        meta_file = uploads_dir / f"{upload_id}.meta"
-
-        if not meta_file.exists():
-            return Response(
-                content=build_error("NoSuchUpload", "The specified upload does not exist."),
-                media_type="application/xml",
-                status_code=404,
-            )
-
-        # Stream part body and compute MD5
-        part_file = uploads_dir / f"{upload_id}.part.{part_number}"
-        size = 0
-        h_md5 = hashlib.md5()
-        # Only pay for SHA-256 (costly on the Pi 3 CPU) when the client sent a real digest
-        h_sha256 = hashlib.sha256() if _has_real_sha256(request) else None
-        hashers = (h_md5, h_sha256) if h_sha256 is not None else (h_md5,)
+        await multipart.parts(upload_id)  # refuse an unknown upload before reading the body
 
         try:
-            async with _upload_slot():
-                with open(part_file, "wb") as f:
-                    async for chunk in request.stream():
-                        size += len(chunk)
-                        if size > settings.max_upload_bytes:
-                            part_file.unlink(missing_ok=True)
-                            return Response(
-                                content=build_error("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size"),
-                                media_type="application/xml",
-                                status_code=400,
-                            )
-                        # Offload disk write and hashing to the thread pool — avoids blocking
-                        # the event loop (critical for Pi 3 with concurrent uploads)
-                        await asyncio.to_thread(_write_and_hash, f, chunk, *hashers)
+            # Only pay for SHA-256 (costly on the Pi 3 CPU) when the client sent a real digest
+            async with uploads.staged(sha256=_has_real_sha256(request)) as staged:
+                async with _upload_slot():
+                    await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
 
-            # Verify the received part against declared metadata
-            sha256_hex = h_sha256.hexdigest() if h_sha256 is not None else None
-            error = _verify_payload(request, size, sha256_hex, h_md5.hexdigest(), key)
-            if error:
-                part_file.unlink(missing_ok=True)
-                return _verification_failed_response(error, key)
+                # Verify the received part against declared metadata
+                error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key)
+                if error:
+                    return _verification_failed_response(error, key)
+                await multipart.save_part(upload_id, part_number, staged)
         except UploadBusy:
             return _slow_down_response(key)
+        except TooLarge as e:
+            return _upload_error_response(e, key)
         except ClientDisconnect:
-            part_file.unlink(missing_ok=True)
             logger.warning("Client disconnected during S3 part upload for %s (content-sha256=%s)", upload_id, request.headers.get("x-amz-content-sha256"))
             return Response(
                 content=build_error("ServiceUnavailable", "Client disconnected during part upload", key=key),
@@ -684,27 +619,14 @@ async def _upload_part(key: str, upload_id: str, part_number: int, request: Requ
                 status_code=503,
             )
 
-        # Record part info in metadata — use a per-upload lock to prevent
-        # concurrent UploadPart requests from overwriting each other's writes
-        etag = f'"{h_md5.hexdigest()}"'
-        if upload_id not in _upload_locks:
-            _upload_locks[upload_id] = asyncio.Lock()
-        async with _upload_locks[upload_id]:
-            with open(meta_file) as f:
-                meta = json.load(f)
-            meta["parts"][str(part_number)] = {
-                "size": size,
-                "etag": etag,
-            }
-            with open(meta_file, "w") as f:
-                json.dump(meta, f)
-
-        logger.info(f"Uploaded part {part_number} for {upload_id} ({size} bytes)")
+        logger.info(f"Uploaded part {part_number} for {upload_id} ({staged.size} bytes)")
 
         return Response(
             status_code=200,
-            headers={"ETag": etag},
+            headers={"ETag": f'"{staged.md5}"'},
         )
+    except NoSuchUpload:
+        return _no_such_upload_response()
     except Exception as e:
         logger.error("Part upload error: %s", e, exc_info=True)
         return Response(
@@ -714,22 +636,38 @@ async def _upload_part(key: str, upload_id: str, part_number: int, request: Requ
         )
 
 
-async def _complete_multipart(key: str, upload_id: str, request: Request) -> Response:
+def _invalid_part_response(error: InvalidUploadPart, key: str) -> Response:
+    number = error.number
+    extra = None
+    if error.reason == "empty":
+        code, message = "MalformedXML", "At least one part must be listed"
+    elif error.reason == "missing":
+        code, message = "InvalidPartOrder", f"Part {number} not found"
+    elif error.reason == "etag":
+        code, message = "InvalidPartOrder", f"ETag mismatch for part {number}"
+    elif error.reason == "file_missing":
+        code, message = "InvalidPart", f"Part {number} file not found"
+        extra = {"PartNumber": str(number)}
+    elif error.reason == "size":
+        code, message = "InvalidPart", f"Part {number} size mismatch: recorded {error.expected}, actual {error.actual}"
+        extra = {"PartNumber": str(number), "ActualSize": str(error.actual)}
+    else:
+        code, message = "InvalidPart", f"Assembled size mismatch: expected {error.expected}, got {error.actual}"
+        extra = {"PartNumber": "0", "ActualSize": str(error.actual)}
+    logger.warning("CompleteMultipartUpload refused for %s: %s", key, message)
+    content = (
+        build_error_with_details(code, message, key=key, extra=extra)
+        if extra else build_error(code, message, key=key)
+    )
+    return Response(content=content, media_type="application/xml", status_code=400)
+
+
+async def _complete_multipart(
+    key: str, upload_id: str, request: Request, multipart: MultipartService
+) -> Response:
     """POST ?uploadId=X — complete the multipart upload."""
     try:
-        uploads_dir = settings.tus_upload_path
-        meta_file = uploads_dir / f"{upload_id}.meta"
-
-        if not meta_file.exists():
-            return Response(
-                content=build_error("NoSuchUpload", "The specified upload does not exist."),
-                media_type="application/xml",
-                status_code=404,
-            )
-
-        # Read metadata
-        with open(meta_file) as f:
-            meta = json.load(f)
+        await multipart.parts(upload_id)  # NoSuchUpload comes before a bad body
 
         # Parse CompleteMultipartUpload XML from request body
         body = await request.body()
@@ -749,9 +687,14 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
                 # Try namespace-qualified first, then fallback
                 pn_text = part_elem.findtext(f"{NS}PartNumber") or part_elem.findtext("PartNumber")
                 etag_text = part_elem.findtext(f"{NS}ETag") or part_elem.findtext("ETag")
-                if pn_text and etag_text:
-                    part_number = int(pn_text)
-                    parts_from_request[part_number] = etag_text
+                if not (pn_text and etag_text):
+                    # Skipping it would join the other parts and drop this one's data
+                    return Response(
+                        content=build_error("MalformedXML", "Each part needs a PartNumber and an ETag"),
+                        media_type="application/xml",
+                        status_code=400,
+                    )
+                parts_from_request[int(pn_text)] = etag_text
         except Exception as e:
             logger.warning("Failed to parse CompleteMultipartUpload XML: %s", e)
             return Response(
@@ -760,177 +703,21 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
                 status_code=400,
             )
 
-        # Verify all parts exist and ETags match
-        for part_num, etag in parts_from_request.items():
-            part_key = str(part_num)
-            if part_key not in meta["parts"]:
-                return Response(
-                    content=build_error("InvalidPartOrder", f"Part {part_num} not found"),
-                    media_type="application/xml",
-                    status_code=400,
-                )
-            # Normalize ETags by stripping quotes (client may send with or without quotes)
-            stored_etag = meta["parts"][part_key]["etag"].strip('"')
-            client_etag = etag.strip('"')
-            if stored_etag != client_etag:
-                logger.debug(
-                    "ETag mismatch for part %d: stored=%s, client=%s",
-                    part_num, stored_etag, client_etag
-                )
-                return Response(
-                    content=build_error("InvalidPartOrder", f"ETag mismatch for part {part_num}"),
-                    media_type="application/xml",
-                    status_code=400,
-                )
-
-        # Verify part file sizes on disk match recorded sizes
-        recorded_total = 0
-        part_files = []
-        for part_num in sorted(parts_from_request.keys()):
-            part_key = str(part_num)
-            recorded_size = meta["parts"][part_key]["size"]
-            part_file = uploads_dir / f"{upload_id}.part.{part_num}"
-            if not part_file.exists():
-                logger.warning(
-                    "Part %d file missing for upload %s",
-                    part_num, upload_id,
-                )
-                return Response(
-                    content=build_error_with_details(
-                        "InvalidPart",
-                        f"Part {part_num} file not found",
-                        key=key,
-                        extra={"PartNumber": str(part_num)},
-                    ),
-                    media_type="application/xml",
-                    status_code=400,
-                )
-            actual_size = part_file.stat().st_size
-            if actual_size != recorded_size:
-                logger.warning(
-                    "Part %d size mismatch for upload %s: recorded=%d, on-disk=%d",
-                    part_num, upload_id, recorded_size, actual_size,
-                )
-                return Response(
-                    content=build_error_with_details(
-                        "InvalidPart",
-                        f"Part {part_num} size mismatch: recorded {recorded_size}, actual {actual_size}",
-                        key=key,
-                        extra={"PartNumber": str(part_num), "ActualSize": str(actual_size)},
-                    ),
-                    media_type="application/xml",
-                    status_code=400,
-                )
-            recorded_total += recorded_size
-            part_files.append(part_file)
-
-        # Concatenate parts to temp file with incremental SHA256
-        target = safe_path(key, allow_root=False)
-        target.parent.mkdir(parents=True, exist_ok=True)
-
-        temp_file = new_temp_path()
-
-        try:
-            # Assembling can move GBs over USB 2.0 — keep it off the event loop
-            total_size, sha256_hex, md5_hex = await asyncio.to_thread(
-                _concat_parts, part_files, temp_file
-            )
-        except Exception as e:
-            temp_file.unlink(missing_ok=True)
-            logger.error("Failed to concatenate parts: %s", e, exc_info=True)
-            return Response(
-                content=build_error("InternalError", "Failed to concatenate parts"),
-                media_type="application/xml",
-                status_code=500,
-            )
-
-        # Verify assembled size matches the sum of part sizes
-        if total_size != recorded_total:
-            logger.warning(
-                "Assembled size mismatch for multipart %s: expected=%d, assembled=%d",
-                key, recorded_total, total_size,
-            )
-            temp_file.unlink(missing_ok=True)
-            return Response(
-                content=build_error_with_details(
-                    "InvalidPart",
-                    f"Assembled size mismatch: expected {recorded_total}, got {total_size}",
-                    key=key,
-                    extra={"PartNumber": "0", "ActualSize": str(total_size)},
-                ),
-                media_type="application/xml",
-                status_code=400,
-            )
-
-        # Move temp file to final destination (atomic on same fs, staged copy otherwise)
-        try:
-            await finalize_upload_async(temp_file, target)
-        except Exception as e:
-            temp_file.unlink(missing_ok=True)
-            logger.error("Failed to move file to final location: %s", e, exc_info=True)
-            return Response(
-                content=build_error("InternalError", "Failed to finalize upload"),
-                media_type="application/xml",
-                status_code=500,
-            )
-
-        # Build ETag for multipart response and storage
-        # For multipart uploads, ETag is "md5-of-part-md5s-partcount"
-        multipart_etag = f"{md5_hex}-{len(parts_from_request)}"
-
-        # Upsert to DB
-        if db.get_pool() is not None:
-            try:
-                rel_path = str(target.relative_to(get_storage()))
-                mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-                ext = target.suffix.lstrip(".").lower() or None
-                await db.upsert_file(
-                    path=rel_path,
-                    filename=target.name,
-                    extension=ext,
-                    size=total_size,
-                    checksum=sha256_hex,
-                    is_dir=False,
-                    modified_at=mtime,
-                    md5=multipart_etag,
-                )
-            except Exception:
-                logger.warning("DB upsert failed after S3 multipart completion of %s", key, exc_info=True)
-
-        # Generate thumbnail
-        try:
-            rel = str(target.relative_to(get_storage()))
-            invalidate_listing_cache(rel)
-            ext = target.suffix.lstrip(".").lower()
-            thumbnails.record_upload()
-            if thumbnails.is_thumbable(ext) and not thumbnails.should_defer_thumbnail():
-                try:
-                    thumbnails.invalidate_thumbnail(rel)
-                    await thumbnails.ensure_thumbnail(rel, ext)
-                except Exception:
-                    logger.warning("Thumbnail generation failed for %s", key, exc_info=True)
-            elif thumbnails.is_thumbable(ext):
-                thumbnails.invalidate_thumbnail(rel)
-        except Exception:
-            pass
-
-        # Clean up parts, metadata, and lock
-        for part_num in parts_from_request.keys():
-            part_file = uploads_dir / f"{upload_id}.part.{part_num}"
-            part_file.unlink(missing_ok=True)
-        meta_file.unlink(missing_ok=True)
-        _upload_locks.pop(upload_id, None)
-
-        # Format ETag for response (add quotes)
-        etag = f'"{multipart_etag}"'
+        stored = await multipart.complete(upload_id, key, parts_from_request)
 
         logger.info(f"Completed multipart upload {upload_id} to {key}")
 
         return Response(
-            content=build_complete_multipart("storage", key, etag, location=f"/storage/{key}"),
+            content=build_complete_multipart("storage", key, f'"{stored.md5}"', location=f"/storage/{key}"),
             media_type="application/xml",
             status_code=200,
         )
+    except NoSuchUpload:
+        return _no_such_upload_response()
+    except InvalidUploadPart as e:
+        return _invalid_part_response(e, key)
+    except (InvalidPath, IsAFolder, NotAFolder) as e:
+        return _upload_error_response(e, key)
     except Exception as e:
         logger.error("Multipart complete error: %s", e, exc_info=True)
         return Response(
@@ -940,59 +727,32 @@ async def _complete_multipart(key: str, upload_id: str, request: Request) -> Res
         )
 
 
-async def _abort_multipart(key: str, upload_id: str) -> Response:
+async def _abort_multipart(upload_id: str, multipart: MultipartService) -> Response:
     """DELETE ?uploadId=X — abort the multipart upload."""
     try:
-        uploads_dir = settings.tus_upload_path
-        meta_file = uploads_dir / f"{upload_id}.meta"
-
-        if not meta_file.exists():
-            return Response(status_code=204)  # S3 returns 204 even if not found
-
-        # Read metadata to find all parts
-        with open(meta_file) as f:
-            meta = json.load(f)
-
-        # Delete all part files
-        for part_num in meta.get("parts", {}).keys():
-            part_file = uploads_dir / f"{upload_id}.part.{part_num}"
-            part_file.unlink(missing_ok=True)
-
-        # Delete metadata and lock
-        meta_file.unlink(missing_ok=True)
-        _upload_locks.pop(upload_id, None)
-
-        logger.info(f"Aborted multipart upload {upload_id}")
-
+        await multipart.abort(upload_id)  # S3 returns 204 even if not found
+        logger.info(f"Multipart abort requested for {upload_id}")
         return Response(status_code=204)
     except Exception as e:
         logger.error("Multipart abort error: %s", e, exc_info=True)
         return Response(status_code=500)
 
 
-async def _list_parts(key: str, upload_id: str) -> Response:
+async def _list_parts(key: str, upload_id: str, multipart: MultipartService) -> Response:
     """GET ?uploadId=X — list all parts of a multipart upload."""
     try:
-        uploads_dir = settings.tus_upload_path
-        meta_file = uploads_dir / f"{upload_id}.meta"
-
-        if not meta_file.exists():
-            return Response(
-                content=build_error("NoSuchUpload", "The specified upload does not exist."),
-                media_type="application/xml",
-                status_code=404,
-            )
-
-        with open(meta_file) as f:
-            meta = json.load(f)
+        try:
+            uploaded = await multipart.parts(upload_id)
+        except NoSuchUpload:
+            return _no_such_upload_response()
 
         # Build parts list
         parts = []
-        for part_num_str, part_info in sorted(meta.get("parts", {}).items(), key=lambda x: int(x[0])):
+        for number, part in sorted(uploaded.items()):
             parts.append({
-                "part_number": int(part_num_str),
-                "size": part_info["size"],
-                "etag": part_info["etag"],
+                "part_number": number,
+                "size": part.size,
+                "etag": f'"{part.md5}"',
                 "modified_at": datetime.now(tz=timezone.utc),
             })
 

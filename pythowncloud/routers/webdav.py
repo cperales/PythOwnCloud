@@ -1,10 +1,9 @@
 """
 WebDAV Server — endpoints under /dav/ for native file manager clients.
-Uploads still use safe_path and upsert_file; delete, MKCOL, MOVE and COPY call StorageService.
+PUT calls UploadService; delete, MKCOL, MOVE and COPY call StorageService.
 Authentication uses HTTP Basic Auth (via verify_basic_auth).
 """
 
-import hashlib
 import logging
 import mimetypes
 from datetime import datetime, timezone
@@ -15,15 +14,21 @@ from pythowncloud.responses import DisconnectAwareFileResponse
 from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
-from pythowncloud.helpers import declared_content_length, get_storage, safe_path
-from pythowncloud.cache import invalidate_listing_cache
-from pythowncloud.uploads import finalize_upload_async, new_temp_path
+from pythowncloud.helpers import declared_content_length, safe_path
 from pythowncloud.webdav_xml import build_propfind_response
-from pythowncloud.application.services import ListingService, StorageService
-from pythowncloud.domain.exceptions import AlreadyExists, InvalidPath, NotAFolder, NotFound
-from pythowncloud.infrastructure.handlers.dependencies import get_listing, get_storage_service
-import pythowncloud.db as db
-import pythowncloud.thumbnails as thumbnails
+from pythowncloud.application.services import ListingService, StorageService, UploadService
+from pythowncloud.domain.exceptions import (
+    AlreadyExists,
+    InvalidPath,
+    IsAFolder,
+    NotAFolder,
+    NotFound,
+)
+from pythowncloud.infrastructure.handlers.dependencies import (
+    get_listing,
+    get_storage_service,
+    get_upload_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,83 +179,43 @@ async def upload_file(
     file_path: str,
     request: Request,
     _auth: str = Depends(verify_basic_auth),
+    uploads: UploadService = Depends(get_upload_service),
 ):
-    """PUT /dav/{file_path} — upload a file (WebDAV client sends raw binary)."""
-    target = safe_path(file_path, allow_root=False)
-    if target.is_dir():
+    """PUT /dav/{file_path} — upload a file (WebDAV client sends raw binary).
+
+    Unlike REST and S3 there is no size limit.
+    """
+    try:
+        await uploads.check_target(file_path)
+        try:
+            declared = declared_content_length(request.headers)
+        except ValueError:
+            return Response(content="Invalid Content-Length header", status_code=400)
+        # Stream to a staged file: an interrupted upload must never touch an existing file
+        async with uploads.staged() as staged:
+            try:
+                await uploads.receive(staged, request.stream())
+            except ClientDisconnect:
+                logger.warning("Client disconnected during WebDAV upload of %s", file_path)
+                return Response(status_code=400)
+
+            # Verify Content-Length matches received size
+            if declared is not None and staged.size != declared:
+                logger.warning(
+                    "WebDAV PUT Content-Length mismatch for %s: declared=%d, received=%d",
+                    file_path, declared, staged.size,
+                )
+                return Response(
+                    content=f"Expected {declared} bytes but received {staged.size} bytes",
+                    status_code=400,
+                )
+            await uploads.store(staged, file_path)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except IsAFolder:
         raise HTTPException(status_code=400, detail="Cannot overwrite a directory")
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    size = 0
-    h = hashlib.sha256()
-    m = hashlib.md5()
-    try:
-        declared = declared_content_length(request.headers)
-    except ValueError:
-        return Response(content="Invalid Content-Length header", status_code=400)
-    # Stream to a temp file: an interrupted upload must never touch an existing file
-    temp_file = new_temp_path()
-    try:
-        try:
-            with open(temp_file, "wb") as f:
-                async for chunk in request.stream():
-                    f.write(chunk)
-                    h.update(chunk)
-                    m.update(chunk)
-                    size += len(chunk)
-        except ClientDisconnect:
-            logger.warning("Client disconnected during WebDAV upload of %s", file_path)
-            return Response(status_code=400)
-
-        # Verify Content-Length matches received size
-        if declared is not None and size != declared:
-            logger.warning(
-                "WebDAV PUT Content-Length mismatch for %s: declared=%d, received=%d",
-                file_path, declared, size,
-            )
-            return Response(
-                content=f"Expected {declared} bytes but received {size} bytes",
-                status_code=400,
-            )
-
-        await finalize_upload_async(temp_file, target)
-    finally:
-        # No-op after a successful move; removes the partial file on any failure
-        temp_file.unlink(missing_ok=True)
-
-    # Update database
-    if db.get_pool() is not None:
-        try:
-            mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-            ext = target.suffix.lstrip(".").lower() or None
-            await db.upsert_file(
-                path=str(target.relative_to(get_storage())),
-                filename=target.name,
-                extension=ext,
-                size=size,
-                checksum=h.hexdigest(),
-                is_dir=False,
-                modified_at=mtime,
-                md5=m.hexdigest(),
-            )
-        except Exception:
-            logger.warning("DB upsert failed after WebDAV upload of %s", file_path, exc_info=True)
-
-    # Generate thumbnail if needed
-    rel = str(target.relative_to(get_storage()))
-    ext_lower = target.suffix.lstrip(".").lower()
-    thumbnails.record_upload()
-    if thumbnails.is_thumbable(ext_lower) and not thumbnails.should_defer_thumbnail():
-        try:
-            thumbnails.invalidate_thumbnail(rel)
-            await thumbnails.ensure_thumbnail(rel, ext_lower)
-        except Exception:
-            logger.warning("Thumbnail generation failed for %s", file_path, exc_info=True)
-    elif thumbnails.is_thumbable(ext_lower):
-        thumbnails.invalidate_thumbnail(rel)
-
-    invalidate_listing_cache(rel)
+    except NotAFolder:
+        raise HTTPException(status_code=409, detail="A file is in the way of this path")
     return Response(status_code=201)
 
 
