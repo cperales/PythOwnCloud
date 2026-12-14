@@ -10,7 +10,7 @@ ffmpeg thumbnail generation (issue #23):
   a broken video leaves no empty thumbnail behind
 - issue #44: audio without cover art has nothing to show (NONE, no warning),
   audio with cover art gets a thumbnail, and a failure logs one warning that
-  names the source file
+  names the source file; an empty file has nothing to show and runs no ffmpeg
 """
 
 import asyncio
@@ -262,6 +262,24 @@ def test_audio_with_cover_art_gets_a_thumbnail(tmp_path):
 
     assert asyncio.run(thumbnails.generate_thumbnail(source, dest, "flac")) is ThumbnailResult.MADE
     assert dest.stat().st_size > 0
+
+
+@pytest.mark.parametrize("ext", ["jpg", "mp4", "mp3"])
+def test_empty_file_has_nothing_to_show(tmp_path, monkeypatch, caplog, ext):
+    async def no_ffmpeg(*args, **kwargs):
+        raise AssertionError("ffmpeg must not run on an empty file")
+
+    monkeypatch.setattr(thumbnails.asyncio, "create_subprocess_exec", no_ffmpeg)
+    source = tmp_path / f"empty.{ext}"
+    source.write_bytes(b"")
+    dest = tmp_path / "thumbs" / f"empty.{ext}.webp"
+
+    with caplog.at_level("WARNING", logger="pythowncloud.thumbnails"):
+        result = asyncio.run(thumbnails.generate_thumbnail(source, dest, ext))
+
+    assert result is ThumbnailResult.NONE
+    assert not dest.exists()
+    assert caplog.records == []
 
 
 @needs_ffmpeg

@@ -184,6 +184,13 @@ def _build_args(source: Path, dest: Path, ext: str, seek: bool = True) -> list[s
     return None
 
 
+def _is_empty(source: Path) -> bool:
+    try:
+        return source.stat().st_size == 0
+    except OSError:
+        return False  # let ffmpeg report what is wrong
+
+
 def _has_output(dest: Path) -> bool:
     try:
         return dest.stat().st_size > 0
@@ -203,6 +210,11 @@ async def generate_thumbnail(
     ext = extension.lower()
     args = _build_args(source, dest, ext)
     if args is None:
+        return ThumbnailResult.NONE
+    if _is_empty(source):
+        # An empty file (an upload that never got its bytes) has no picture;
+        # ffmpeg would only fail with "Invalid data found when processing input"
+        logger.debug("%s is empty, no thumbnail", source)
         return ThumbnailResult.NONE
     dest.parent.mkdir(parents=True, exist_ok=True)
 

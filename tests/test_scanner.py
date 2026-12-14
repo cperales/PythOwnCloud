@@ -179,6 +179,19 @@ def test_thumbnail_failures_are_reported_and_nothing_to_show_is_not(storage, mon
     assert "thumbs=1 thumb_failures=2 errors=0" in caplog.text
 
 
+def test_empty_files_are_not_queued_for_a_thumbnail(storage, monkeypatch):
+    fake = FakeThumbnailer(delay=0)
+    monkeypatch.setattr(thumbnails, "generate_thumbnail", fake)
+    (storage / "empty.jpg").write_bytes(b"")
+    _make_files(storage, ["photo.jpg"])
+
+    result, paths = _scan()
+
+    assert fake.done == ["photo.jpg"]
+    assert (result["thumbnails_generated"], result["thumbnail_failures"]) == (1, 0)
+    assert paths == {"empty.jpg", "photo.jpg"}
+
+
 def test_failing_entry_is_counted_and_scan_finishes(storage, monkeypatch):
     monkeypatch.setattr(thumbnails, "generate_thumbnail", FakeThumbnailer())
     monkeypatch.setattr(scanner, "_QUEUE_MAXSIZE", 2)

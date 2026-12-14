@@ -24,7 +24,7 @@ class LocalThumbnails:
         return (
             thumbnails.is_thumbable(_extension(path))
             and not thumbnails.thumbnail_exists(path)
-            and size <= settings.thumb_max_source_bytes
+            and 0 < size <= settings.thumb_max_source_bytes
         )
 
     async def generate(self, path: str) -> ThumbnailResult:
