@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Iterator, Protocol
 
 from pythowncloud.domain.entities import Entry, FolderListing, StoredFile
+from pythowncloud.domain.events import Event
 
 
 class FileIndex(Protocol):
@@ -45,6 +46,24 @@ class FileIndex(Protocol):
         """
         ...
 
+    # Writes. While the index is not available they do nothing.
+
+    async def upsert(self, entry: Entry) -> None:
+        """Add or replace the entry at entry.path. The root never gets an entry."""
+        ...
+
+    async def delete(self, path: str) -> None:
+        """Remove the entry at path and every entry under it."""
+        ...
+
+    async def move(self, source: str, dest: str) -> None:
+        """Re-key the entry at source and every entry under it to dest."""
+        ...
+
+    async def copy(self, source: str, dest: str) -> None:
+        """Copy every entry under source (not source itself) to the same place under dest."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class BlobStat:
@@ -71,6 +90,39 @@ class BlobStore(Protocol):
         """Names and metadata of the direct children of a folder, hidden ones excluded."""
         ...
 
+    # Changes. Callers check existence and overwrite rules first.
+
+    async def delete(self, path: str) -> None:
+        """Remove a file, or a folder with everything in it."""
+        ...
+
+    async def make_folder(self, path: str, parents: bool) -> None:
+        """Create a folder (no error if it already is one). Without parents,
+        the parent must exist (FileNotFoundError otherwise)."""
+        ...
+
+    async def move(self, source: str, dest: str) -> None:
+        """Rename source to dest; its parent folders are created. dest does not
+        exist, or is a file the rename replaces in one step."""
+        ...
+
+    async def copy(self, source: str, dest: str) -> None:
+        """Copy a file (keeping its modification time) or a folder tree to dest;
+        its parent folders are created. dest does not exist, or is a file the
+        copy replaces in one step (the old file stays if the copy fails)."""
+        ...
+
+    async def same(self, a: str, b: str) -> bool:
+        """Whether two existing paths are the same file or folder (symlinks,
+        case-insensitive disks)."""
+        ...
+
+    async def hash(self, path: str) -> tuple[str, str]:
+        """SHA256 and MD5 hex digests of a file's contents."""
+        ...
+
+    async def set_modified(self, path: str, modified_at: datetime) -> None: ...
+
 
 class ListingCache(Protocol):
     """A short-lived cache of folder listings, keyed by folder path."""
@@ -92,3 +144,9 @@ class ListingCache(Protocol):
         ...
 
     def clear(self) -> None: ...
+
+
+class EventPublisher(Protocol):
+    """Hands domain events to whoever subscribed to them."""
+
+    async def publish(self, event: Event) -> None: ...

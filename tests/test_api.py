@@ -28,10 +28,20 @@ def override_settings(tmp_path_factory):
     return storage
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def client(override_settings):
+    """TestClient as a context manager, so lifespan opens the database: listings come from it."""
     import pythowncloud.main as main
-    return TestClient(main.app)
+
+    async def no_scan():
+        return {}
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(config.settings, "storage_path", str(override_settings))
+        mp.setattr(config.settings, "db_path_dir", str(override_settings))
+        mp.setattr(main, "run_scan", no_scan)
+        with TestClient(main.app) as test_client:
+            yield test_client
 
 
 @pytest.fixture()

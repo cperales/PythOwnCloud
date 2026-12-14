@@ -1,3 +1,3 @@
-from pythowncloud.application.validators.paths import normalize_path, parent_of
+from pythowncloud.application.validators.paths import is_inside, normalize_path, parent_of
 
-__all__ = ["normalize_path", "parent_of"]
+__all__ = ["is_inside", "normalize_path", "parent_of"]

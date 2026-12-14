@@ -1,6 +1,8 @@
 """In-memory adapters, for tests and for using the library without a disk or database."""
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import posixpath
 from datetime import datetime, timezone
 from typing import Iterator
@@ -80,6 +82,34 @@ class InMemoryFileIndex:
         )
         return found[:limit] if limit > 0 else found
 
+    def _tree(self, path: str) -> list[str]:
+        return [p for p in self.entries if p == path or _under(p, path) is not None]
+
+    async def upsert(self, entry: Entry) -> None:
+        if self.available and entry.path:
+            self.entries[entry.path] = entry
+
+    async def delete(self, path: str) -> None:
+        if self.available:
+            for p in self._tree(path):
+                del self.entries[p]
+
+    async def move(self, source: str, dest: str) -> None:
+        if not self.available:
+            return
+        for p in self._tree(source):
+            new = dest + p[len(source):]
+            self.entries[new] = dataclasses.replace(
+                self.entries.pop(p), path=new, name=posixpath.basename(new)
+            )
+
+    async def copy(self, source: str, dest: str) -> None:
+        if not self.available:
+            return
+        for p in [p for p in self._tree(source) if p != source]:
+            new = dest + p[len(source):]
+            self.entries[new] = dataclasses.replace(self.entries[p], path=new)
+
 
 class InMemoryBlobStore:
     """A BlobStore that only records which files and folders exist."""
@@ -89,9 +119,15 @@ class InMemoryBlobStore:
     def __init__(self) -> None:
         self.files: dict[str, BlobStat] = {}
         self.folders: dict[str, BlobStat] = {}
+        self.contents: dict[str, bytes] = {}
 
-    def add_file(self, path: str, size: int = 0, modified_at: datetime | None = None) -> None:
-        self.files[path] = BlobStat(is_dir=False, size=size, modified_at=modified_at or _now())
+    def add_file(
+        self, path: str, size: int = 0, modified_at: datetime | None = None, content: bytes = b""
+    ) -> None:
+        self.files[path] = BlobStat(
+            is_dir=False, size=size or len(content), modified_at=modified_at or _now()
+        )
+        self.contents[path] = content
 
     def add_folder(self, path: str, modified_at: datetime | None = None) -> None:
         self.folders[path] = BlobStat(is_dir=True, size=0, modified_at=modified_at or _now())
@@ -119,3 +155,43 @@ class InMemoryBlobStore:
             else:
                 children[name] = stat
         yield from sorted(children.items())
+
+    def _tree(self, path: str) -> list[tuple[dict, str]]:
+        return [
+            (store, p)
+            for store in (self.files, self.folders, self.contents)
+            for p in list(store)
+            if p == path or _under(p, path) is not None
+        ]
+
+    async def delete(self, path: str) -> None:
+        for store, p in self._tree(path):
+            del store[p]
+
+    async def make_folder(self, path: str, parents: bool) -> None:
+        parent = posixpath.dirname(path)
+        parent_stat = await self.stat(parent)
+        if parent_stat is not None and not parent_stat.is_dir:
+            raise NotADirectoryError(parent)
+        if not parents and parent_stat is None:
+            raise FileNotFoundError(parent)
+        self.add_folder(path)
+
+    async def move(self, source: str, dest: str) -> None:
+        for store, p in self._tree(source):
+            store[dest + p[len(source):]] = store.pop(p)
+
+    async def copy(self, source: str, dest: str) -> None:
+        for store, p in self._tree(source):
+            store[dest + p[len(source):]] = store[p]
+
+    async def same(self, a: str, b: str) -> bool:
+        return a == b
+
+    async def hash(self, path: str) -> tuple[str, str]:
+        content = self.contents.get(path, b"")
+        return hashlib.sha256(content).hexdigest(), hashlib.md5(content).hexdigest()
+
+    async def set_modified(self, path: str, modified_at: datetime) -> None:
+        store = self.files if path in self.files else self.folders
+        store[path] = dataclasses.replace(store[path], modified_at=modified_at)
