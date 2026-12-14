@@ -1,6 +1,8 @@
 """create_app() with in-memory adapters: no database, no disk, state per app."""
 
+import asyncio
 import base64
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -104,8 +106,8 @@ def test_two_apps_do_not_share_files_or_sessions(env):
         assert b_names == ["only-b.txt"]
 
         assert a.post("/api/scan", headers=AUTH).status_code == 200
-        assert a.get("/api/scan", headers=AUTH).json()["last_scan"] is not None
-        assert b.get("/api/scan", headers=AUTH).json()["last_scan"] is None
+        assert a.get("/api/scan", headers=AUTH).json()["last_scan"]["result"]["scanned"] == 1
+        assert b.get("/api/scan", headers=AUTH).json()["last_scan"]["result"] == {}
 
 
 class UnavailableSessionStore:
@@ -140,3 +142,31 @@ def test_unavailable_sessions_keep_the_same_responses(env):
 
         r = client.get("/files/", headers={"Cookie": "session=anything"})
         assert r.status_code == 401
+
+
+def test_failed_startup_scan_is_logged_and_reported(env, monkeypatch, caplog):
+    async def unreadable(container=None):
+        raise OSError("drive gone")
+
+    monkeypatch.setattr(fast_api, "run_scan", unreadable)
+    # configure_logging(), run by an earlier test, may have cut caplog off
+    monkeypatch.setattr(logging.getLogger("pythowncloud"), "propagate", True)
+
+    with TestClient(fast_api.create_app(build_memory_container())) as client:
+        status = client.get("/api/scan", headers=AUTH).json()
+
+    assert status["status"] == "idle"
+    assert status["last_scan"]["result"] == {"error": "OSError: drive gone"}
+    assert "Scan failed" in caplog.text and "drive gone" in caplog.text
+
+
+def test_no_second_scan_while_the_startup_scan_runs(env, monkeypatch):
+    async def endless(container=None):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fast_api, "run_scan", endless)
+
+    with TestClient(fast_api.create_app(build_memory_container())) as client:
+        assert client.get("/api/scan", headers=AUTH).json()["status"] == "running"
+        assert client.post("/api/scan", headers=AUTH).status_code == 409
+    # leaving the block cancels the scan: shutdown must not hang

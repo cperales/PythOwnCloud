@@ -7,6 +7,7 @@ left a handler like `openVideoPlayer(`, so clicking a media file did nothing.
 """
 
 import re
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -48,7 +49,11 @@ def browse_html(tmp_path):
         config.settings.login_password_hash = hash_password("hunter2")
 
         with TestClient(main.app) as client:
-            client.post("/api/scan", headers={"X-API-Key": API_KEY})
+            # The DB is new, so startup scans the files: wait for it
+            deadline = time.monotonic() + 30
+            while client.get("/api/scan", headers={"X-API-Key": API_KEY}).json()["status"] == "running":
+                assert time.monotonic() < deadline, "startup scan did not finish"
+                time.sleep(0.05)
             r = client.post("/login", data={"password": "hunter2"}, follow_redirects=False)
             assert r.status_code == 303
             page = client.get("/browse/")

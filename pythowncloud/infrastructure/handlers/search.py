@@ -1,7 +1,6 @@
 """API search and scan endpoints."""
-import logging
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
@@ -9,8 +8,6 @@ from pythowncloud.auth import verify_api_key
 from pythowncloud.domain.repositories import FileIndex
 from pythowncloud.infrastructure.handlers.dependencies import get_index
 import pythowncloud.scanner as scanner
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -46,22 +43,7 @@ async def trigger_scan(
 
     container.scan_running = True
 
-    async def _run_and_clear():
-        try:
-            try:
-                result = await scanner.run_scan(container)
-            except Exception as e:
-                logger.exception("Scan failed")
-                result = {"error": f"{type(e).__name__}: {e}"}
-            # Recorded before the flag clears, so "idle" always comes with this scan's result.
-            container.last_scan = {
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                "result": result,
-            }
-        finally:
-            container.scan_running = False
-
-    background_tasks.add_task(_run_and_clear)
+    background_tasks.add_task(scanner.run_and_record, container, scanner.run_scan)
     return {"message": "Scan started", "status": "running"}
 
 

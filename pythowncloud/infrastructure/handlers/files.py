@@ -12,6 +12,7 @@ from pythowncloud.auth import verify_api_key_or_session
 from pythowncloud.models import DirectoryListing, FileInfo, MoveRequest, UploadResponse
 from pythowncloud.helpers import declared_content_length, get_storage, safe_path
 from pythowncloud.application.services import ListingService, StorageService, UploadService
+from pythowncloud.application.validators import normalize_path
 from pythowncloud.domain.exceptions import (
     AlreadyExists,
     InvalidPath,
@@ -58,15 +59,14 @@ async def get_file(
     _key: str = Depends(verify_api_key_or_session),
     listing: ListingService = Depends(get_listing),
 ):
-    rel = file_path.strip("/")
     try:
+        # The folder a link really points to is the one the index knows
+        rel = listing.blobs.canonical(normalize_path(file_path))
         entries = await listing.list_folder(rel)
     except NotAFolder:
         pass  # a file: download it below
     except InvalidPath as e:
         raise HTTPException(status_code=403, detail=str(e))
-    except NotFound:
-        raise HTTPException(status_code=404, detail="Not found")
     except StorageError:
         raise HTTPException(status_code=404, detail="Not found")
     else:
@@ -81,7 +81,7 @@ async def get_file(
             )
             for e in entries
         ]
-        return DirectoryListing(path=rel, items=items, total=len(items))
+        return DirectoryListing(path=rel or ".", items=items, total=len(items))
     target = safe_path(file_path)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")

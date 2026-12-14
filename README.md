@@ -36,7 +36,7 @@ pytest
 The repository runs with `uvicorn entrypoint:app`. An installed package (outside the repo) starts with the app factory:
 
 ```bash
-uvicorn --factory pythowncloud.infrastructure.fast_api:create_app --host 0.0.0.0 --port 8000 --workers 1
+uvicorn --factory pythowncloud.infrastructure.fast_api:create_server_app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 ## Quick Start

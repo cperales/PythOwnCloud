@@ -233,7 +233,8 @@ def test_scan_status_reports_last_scan(client, storage):
     _make_files(storage, ["x.jpg", "y.txt"])
 
     before = client.get("/api/scan", headers=auth).json()
-    assert before == {"status": "idle", "last_scan": None}
+    assert before["status"] == "idle"
+    assert before["last_scan"]["result"] == {}  # the (stubbed) startup scan of an empty index
 
     assert client.post("/api/scan", headers=auth).status_code == 200
 

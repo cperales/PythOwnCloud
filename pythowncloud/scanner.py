@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from pythowncloud.config import settings
 from pythowncloud.infrastructure.container import default_container
@@ -54,3 +55,26 @@ async def run_scan(container: "Container | None" = None) -> dict:
         "errors": counts["errors"],
         "sessions_purged": purged,
     }
+
+
+async def run_and_record(
+    container: "Container", scan: "Callable[[Container], Awaitable[dict]]"
+) -> None:
+    """Run scan and keep its outcome for ``GET /api/scan``.
+
+    The caller sets ``container.scan_running`` first, so no other scan can start
+    in between; it is cleared here.
+    """
+    try:
+        try:
+            result = await scan(container)
+        except Exception as e:
+            logger.exception("Scan failed")
+            result = {"error": f"{type(e).__name__}: {e}"}
+        # Recorded before the flag clears, so "idle" always comes with this scan's result.
+        container.last_scan = {
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "result": result,
+        }
+    finally:
+        container.scan_running = False

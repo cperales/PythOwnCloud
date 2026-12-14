@@ -17,7 +17,8 @@ from starlette.requests import Request
 from pythowncloud.infrastructure.container import Container, default_container
 from pythowncloud.infrastructure.handlers import login, files, dirs, browse, search, webdav, s3
 from pythowncloud.infrastructure.schemas.s3_xml import build_error
-from pythowncloud.scanner import run_scan
+from pythowncloud.logging_config import configure_logging
+from pythowncloud.scanner import run_and_record, run_scan
 
 logger = logging.getLogger(__name__)
 s3_logger = logging.getLogger("pythowncloud.s3")
@@ -72,14 +73,16 @@ async def lifespan(app: FastAPI):
     scan_task: asyncio.Task | None = None
     if await container.index.is_empty():
         logger.info("Fresh database detected — triggering initial scan")
-        scan_task = asyncio.create_task(run_scan(container))
+        # Flagged and recorded like a scan asked for over the API
+        container.scan_running = True
+        scan_task = asyncio.create_task(run_and_record(container, run_scan))
 
     try:
         yield
     finally:
         if scan_task is not None:
             scan_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
+            with suppress(asyncio.CancelledError):
                 await scan_task
         await container.shutdown()
 
@@ -129,3 +132,12 @@ def create_app(container: Container | None = None) -> FastAPI:
     app.include_router(webdav.router)
     app.include_router(s3.router)  # S3-compatible API at /storage/ (no prefix)
     return app
+
+
+def create_server_app() -> FastAPI:
+    """The server, with its logging set up: what ``uvicorn --factory`` is given.
+
+    ``create_app`` leaves logging alone, as an app built into something else should.
+    """
+    configure_logging()
+    return create_app()
