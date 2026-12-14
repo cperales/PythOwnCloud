@@ -24,7 +24,7 @@ needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg
 
 @pytest.fixture(autouse=True)
 def fresh_semaphore(monkeypatch):
-    monkeypatch.setattr(thumbnails, "_semaphore", None)
+    monkeypatch.setattr(thumbnails, "_slots", None)
     monkeypatch.setattr(settings, "thumb_width", 64)
 
 
@@ -57,7 +57,7 @@ def test_ffmpeg_that_hangs_is_killed_and_frees_its_slot(monkeypatch):
         # The only slot is free again: a second call gets it and times out too,
         # instead of waiting for the first process forever.
         assert await asyncio.wait_for(thumbnails._run_ffmpeg(["-i", "in", "out"]), timeout=5) is False
-        assert not thumbnails._get_semaphore().locked()
+        assert not thumbnails._get_slots().locked()
 
     asyncio.run(go())
     assert len(hanging.procs) == 2
@@ -78,7 +78,7 @@ def test_cancelled_caller_kills_ffmpeg(monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert not thumbnails._get_semaphore().locked()
+        assert not thumbnails._get_slots().locked()
 
     asyncio.run(go())
     assert hanging.procs[0].returncode is not None  # killed and reaped, not left running
@@ -110,7 +110,7 @@ def test_ffmpeg_that_exits_at_the_deadline_is_not_an_error(monkeypatch):
 
     async def go():
         assert await thumbnails._run_ffmpeg(["-i", "in", "out"]) is False
-        assert not thumbnails._get_semaphore().locked()
+        assert not thumbnails._get_slots().locked()
 
     asyncio.run(go())
 

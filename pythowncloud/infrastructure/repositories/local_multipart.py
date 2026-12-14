@@ -54,9 +54,16 @@ def _concat(part_files: list[Path], staged: LocalStagedFile) -> None:
 
 
 class LocalMultipartStore:
-    def __init__(self) -> None:
-        # Per upload, so concurrent parts don't overwrite each other's metadata
+    def __init__(self, lock=None) -> None:
+        # Per upload, so concurrent parts don't overwrite each other's metadata.
+        # With several workers, lock (a FileMutex) covers every upload in every worker.
+        self._shared_lock = lock
         self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, upload_id: str):
+        if self._shared_lock is not None:
+            return self._shared_lock
+        return self._locks.setdefault(upload_id, asyncio.Lock())
 
     def _meta_file(self, upload_id: str) -> Path | None:
         """The metadata file of an upload in progress, or None."""
@@ -94,7 +101,7 @@ class LocalMultipartStore:
 
     async def save_part(self, upload_id: str, number: int, staged: LocalStagedFile) -> None:
         await asyncio.to_thread(staged.close)
-        async with self._locks.setdefault(upload_id, asyncio.Lock()):
+        async with self._lock(upload_id):
             meta_file = self._meta_file(upload_id)
             if meta_file is None:  # aborted while the part was arriving
                 raise NoSuchUpload(upload_id)
@@ -121,7 +128,8 @@ class LocalMultipartStore:
         if not _UPLOAD_ID.fullmatch(upload_id):
             return
         uploads_dir = settings.tus_upload_path
-        for part_file in uploads_dir.glob(f"{upload_id}.part.*"):
-            part_file.unlink(missing_ok=True)
-        (uploads_dir / f"{upload_id}.meta").unlink(missing_ok=True)
+        async with self._lock(upload_id):
+            for part_file in uploads_dir.glob(f"{upload_id}.part.*"):
+                part_file.unlink(missing_ok=True)
+            (uploads_dir / f"{upload_id}.meta").unlink(missing_ok=True)
         self._locks.pop(upload_id, None)

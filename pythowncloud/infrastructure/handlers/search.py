@@ -36,12 +36,10 @@ async def trigger_scan(
     index: FileIndex = Depends(get_index),
 ):
     container = request.app.state.container
-    if container.scan_running:
-        raise HTTPException(status_code=409, detail="Scan already in progress")
     if not index.available:
         raise HTTPException(status_code=503, detail="Database not configured")
-
-    container.scan_running = True
+    if not container.coordination.scan.try_start():
+        raise HTTPException(status_code=409, detail="Scan already in progress")
 
     background_tasks.add_task(scanner.run_and_record, container, scanner.run_scan)
     return {"message": "Scan started", "status": "running"}
@@ -51,7 +49,8 @@ async def trigger_scan(
 async def scan_status(request: Request, _key: str = Depends(verify_api_key)):
     """Whether a scan is running, and the summary of the last one to finish."""
     container = request.app.state.container
+    scan = container.coordination.scan
     return {
-        "status": "running" if container.scan_running else "idle",
-        "last_scan": container.last_scan,
+        "status": "running" if scan.running else "idle",
+        "last_scan": scan.last,
     }

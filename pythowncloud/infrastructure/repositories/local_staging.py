@@ -221,11 +221,20 @@ async def cleanup_abandoned_uploads() -> None:
     await asyncio.to_thread(_cleanup_sync)
 
 
-async def periodic_upload_cleanup() -> None:
-    """Run cleanup at startup and then hourly, for as long as the app is up."""
+async def periodic_upload_cleanup(exclusive=None) -> None:
+    """Run cleanup at startup and then hourly, for as long as the app is up.
+
+    exclusive(name) is a context manager that yields whether this process got
+    the job; with several workers only one of them cleans at a time.
+    """
     while True:
         try:
-            await cleanup_abandoned_uploads()
+            if exclusive is None:
+                await cleanup_abandoned_uploads()
+            else:
+                with exclusive("upload-cleanup") as mine:
+                    if mine:
+                        await cleanup_abandoned_uploads()
         except Exception:
             logger.warning("Upload cleanup failed", exc_info=True)
         await asyncio.sleep(_CLEANUP_INTERVAL_SECONDS)

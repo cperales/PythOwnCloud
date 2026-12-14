@@ -31,7 +31,7 @@ def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "storage_path", str(data))
     monkeypatch.setattr(settings, "db_path_dir", str(tmp_path / "db"))
     monkeypatch.setattr(settings, "thumbnails_dir", str(tmp_path / "thumbs"))
-    monkeypatch.setattr(thumbnails, "_semaphore", None)
+    monkeypatch.setattr(thumbnails, "_slots", None)
     thumbnails._thumb_exists_cache.clear()
     return data
 

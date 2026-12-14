@@ -62,19 +62,19 @@ async def run_and_record(
 ) -> None:
     """Run scan and keep its outcome for ``GET /api/scan``.
 
-    The caller sets ``container.scan_running`` first, so no other scan can start
-    in between; it is cleared here.
+    The caller starts it with ``container.coordination.scan.try_start()`` first,
+    so no other scan (in any worker) can start in between; it is finished here.
     """
+    result: dict = {"error": "cancelled"}
     try:
         try:
             result = await scan(container)
         except Exception as e:
             logger.exception("Scan failed")
             result = {"error": f"{type(e).__name__}: {e}"}
+    finally:
         # Recorded before the flag clears, so "idle" always comes with this scan's result.
-        container.last_scan = {
+        container.coordination.scan.finish({
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "result": result,
-        }
-    finally:
-        container.scan_running = False
+        })

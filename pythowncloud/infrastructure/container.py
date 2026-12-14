@@ -23,6 +23,7 @@ from pythowncloud.domain.repositories import (
     Staging,
     Thumbnails,
 )
+from pythowncloud.infrastructure.coordination import Coordination
 from pythowncloud.infrastructure.events.bus import InProcessEventBus, Subscriber
 from pythowncloud.infrastructure.events.listing_cache import listing_cache_subscriber
 
@@ -39,8 +40,7 @@ class Container:
     multipart: MultipartService
     reconcile: ReconcileService
     sessions: SessionStore
-    scan_running: bool = False
-    last_scan: dict | None = None
+    coordination: Coordination = field(default_factory=lambda: Coordination.local(2, 2))
     startup_hook: Callable[["Container"], Awaitable[None]] | None = None
     shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None
     cleanup_task: asyncio.Task | None = field(default=None, init=False, repr=False)
@@ -70,6 +70,7 @@ class Container:
         multipart_store: MultipartStore,
         thumbnails: Thumbnails,
         sessions: SessionStore,
+        coordination: Coordination | None = None,
         subscribers: tuple[Subscriber, ...] = (),
         startup_hook: Callable[["Container"], Awaitable[None]] | None = None,
         shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None,
@@ -92,6 +93,7 @@ class Container:
             multipart=MultipartService(multipart_store, uploads),
             reconcile=ReconcileService(index, blobs, thumbnails, events),
             sessions=sessions,
+            coordination=coordination if coordination is not None else Coordination.local(2, 2),
             startup_hook=startup_hook,
             shutdown_hook=shutdown_hook,
         )
@@ -100,9 +102,14 @@ class Container:
 async def _start_server(container: Container) -> None:
     """Open the DB, create the schema and cache dirs, start upload cleanup."""
     import pythowncloud.db as db
+    from pythowncloud import thumbnails
     from pythowncloud.config import settings
     from pythowncloud.infrastructure.repositories.local_staging import periodic_upload_cleanup
 
+    coordination = container.coordination
+    if coordination.lock_dir is not None:
+        coordination.lock_dir.mkdir(parents=True, exist_ok=True)
+    thumbnails.use_slots(coordination.ffmpeg_slots)
     await db.create_pool()
     await db.init_schema()
     # Ensure upload staging and thumbnail directories exist
@@ -110,7 +117,7 @@ async def _start_server(container: Container) -> None:
     settings.tus_upload_path.mkdir(parents=True, exist_ok=True)
     settings.thumbnails_path.mkdir(parents=True, exist_ok=True)
     # Schedule recurring cleanup of abandoned uploads as a background task
-    container.cleanup_task = asyncio.create_task(periodic_upload_cleanup())
+    container.cleanup_task = asyncio.create_task(periodic_upload_cleanup(coordination.exclusive))
 
 
 async def _stop_server(container: Container) -> None:
@@ -129,14 +136,27 @@ def build_default_container() -> Container:
     from pythowncloud.infrastructure.repositories.local_thumbnails import LocalThumbnails
     from pythowncloud.infrastructure.repositories.sqlite_index import SqliteFileIndex
     from pythowncloud.infrastructure.repositories.sqlite_sessions import SqliteSessionStore
-    from pythowncloud.infrastructure.repositories.ttl_cache import TTLListingCache
+    from pythowncloud.infrastructure.repositories.ttl_cache import (
+        SharedTTLListingCache,
+        TTLListingCache,
+    )
+
+    slots = (settings.s3_max_concurrent_uploads, settings.thumb_max_concurrent)
+    if settings.workers > 1:
+        # Several uvicorn workers: share the state through lock files
+        coordination = Coordination.files(settings.lock_path, *slots)
+        listing_cache = SharedTTLListingCache(settings.lock_path, maxsize=256, ttl=30)
+    else:
+        coordination = Coordination.local(*slots)
+        listing_cache = TTLListingCache(maxsize=256, ttl=30)
 
     return Container.build(
         index=SqliteFileIndex(),
         blobs=LocalDiskBlobStore(lambda: Path(settings.storage_path)),
-        listing_cache=TTLListingCache(maxsize=256, ttl=30),
+        listing_cache=listing_cache,
         staging=LocalStaging(),
-        multipart_store=LocalMultipartStore(),
+        multipart_store=LocalMultipartStore(lock=coordination.multipart_lock),
+        coordination=coordination,
         thumbnails=LocalThumbnails(),
         sessions=SqliteSessionStore(),
         subscribers=(thumbnail_subscriber,),

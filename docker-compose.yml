@@ -24,10 +24,13 @@ services:
       - POC_S3_MAX_CONCURRENT_UPLOADS=${POC_S3_MAX_CONCURRENT_UPLOADS:-2}
       - POC_S3_UPLOAD_QUEUE_TIMEOUT_SECONDS=${POC_S3_UPLOAD_QUEUE_TIMEOUT_SECONDS:-60}
       - POC_LOG_LEVEL=${POC_LOG_LEVEL:-INFO}
+      # uvicorn worker processes; 3 suits a Pi 3 (leaves a core for other services)
+      - POC_WORKERS=${POC_WORKERS:-1}
     logging:
       driver: json-file
       options:
         max-size: "10m"   # rotate at 10 MB
         max-file: "3"     # keep 3 files (~30 MB max) to protect the SD card
+    # Budget about 60 MB per worker: 3 workers + 2 ffmpeg thumbnails fit in 600 MB
     mem_limit: 600m       # caps app + ffmpeg thumbnails: OOM kills ffmpeg inside the container, never hangs the Pi
     memswap_limit: 600m   # = mem_limit: no swap, so no thrashing on the USB swapfile

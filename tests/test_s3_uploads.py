@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 import pytest
+
+from pythowncloud.infrastructure.coordination import LocalSlots
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect, Request
 
@@ -238,8 +240,8 @@ class TestMultipartUpload:
 
 class TestUploadCap:
     @pytest.fixture
-    def no_free_slots(self, monkeypatch):
-        monkeypatch.setattr(s3, "_upload_slots", asyncio.Semaphore(0))
+    def no_free_slots(self, client, monkeypatch):
+        monkeypatch.setattr(client.app.state.container.coordination, "upload_slots", LocalSlots(0))
         monkeypatch.setattr(settings, "s3_upload_queue_timeout_seconds", 0.1)
 
     def test_put_object_gets_slow_down_when_full(self, client, storage, no_free_slots):
@@ -252,7 +254,7 @@ class TestUploadCap:
 
     def test_upload_part_gets_slow_down_when_full(self, client, storage, monkeypatch):
         upload_id = _initiate(client, "cap/busy-mp.bin")
-        monkeypatch.setattr(s3, "_upload_slots", asyncio.Semaphore(0))
+        monkeypatch.setattr(client.app.state.container.coordination, "upload_slots", LocalSlots(0))
         monkeypatch.setattr(settings, "s3_upload_queue_timeout_seconds", 0.1)
 
         resp = _put(
@@ -265,40 +267,39 @@ class TestUploadCap:
         assert not (storage / ".uploads" / f"{upload_id}.part.1").exists()
 
     def test_slot_times_out_when_full(self, monkeypatch):
-        monkeypatch.setattr(s3, "_upload_slots", asyncio.Semaphore(1))
+        slots = LocalSlots(1)
         monkeypatch.setattr(settings, "s3_upload_queue_timeout_seconds", 0.05)
 
         async def scenario():
-            async with s3._upload_slot():
+            async with s3._upload_slot(slots):
                 with pytest.raises(s3.UploadBusy):
-                    async with s3._upload_slot():
+                    async with s3._upload_slot(slots):
                         pass
             # first holder released it, so it can be taken again
-            async with s3._upload_slot():
+            async with s3._upload_slot(slots):
                 pass
 
         asyncio.run(scenario())
 
     def test_slot_released_when_body_raises(self, monkeypatch):
-        sem = asyncio.Semaphore(1)
-        monkeypatch.setattr(s3, "_upload_slots", sem)
+        slots = LocalSlots(1)
 
         async def scenario():
             with pytest.raises(RuntimeError):
-                async with s3._upload_slot():
+                async with s3._upload_slot(slots):
                     raise RuntimeError("client went away")
-            assert not sem.locked()
+            assert not slots.locked()
 
         asyncio.run(scenario())
 
     def test_never_exceeds_cap(self, monkeypatch):
-        monkeypatch.setattr(s3, "_upload_slots", asyncio.Semaphore(2))
+        slots = LocalSlots(2)
         monkeypatch.setattr(settings, "s3_upload_queue_timeout_seconds", 5)
         running = peak = 0
 
         async def upload():
             nonlocal running, peak
-            async with s3._upload_slot():
+            async with s3._upload_slot(slots):
                 running += 1
                 peak = max(peak, running)
                 await asyncio.sleep(0.02)

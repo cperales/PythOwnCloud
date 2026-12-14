@@ -5,7 +5,7 @@ Configuration — loaded from environment variables or .env file.
 import os
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # Server settings
     host: str = "0.0.0.0"
     port: int = 8000
+
+    # uvicorn worker processes (python -m pythowncloud). With more than one,
+    # the workers coordinate through lock files in lock_path (local disk only).
+    workers: int = Field(default=1, ge=1)
 
     # Log level for the pythowncloud.* loggers (DEBUG, INFO, WARNING, ERROR, CRITICAL)
     log_level: str = "INFO"
@@ -126,6 +130,11 @@ class Settings(BaseSettings):
         if self.tus_upload_dir:
             return Path(self.tus_upload_dir)
         return Path(self.storage_path) / ".uploads"
+
+    @property
+    def lock_path(self) -> Path:
+        """Lock files the workers share, inside the upload staging dir."""
+        return self.tus_upload_path / "locks"
 
 
 settings = Settings()

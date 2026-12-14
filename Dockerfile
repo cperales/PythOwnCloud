@@ -32,4 +32,5 @@ HEALTHCHECK --interval=300s --timeout=10s --start-period=30s --retries=3 \
 
 # tini handles PID 1 + signal forwarding properly
 ENTRYPOINT ["tini", "--"]
-CMD ["uvicorn", "entrypoint:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# POC_WORKERS (default 1) sets the number of uvicorn workers
+CMD ["python", "-m", "pythowncloud"]
