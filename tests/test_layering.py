@@ -14,7 +14,7 @@ FORBIDDEN = (
     "fastapi", "starlette", "aiosqlite", "sqlite3", "pydantic", "pydantic_settings",
     "cachetools", "jinja2", "uvicorn",
     "pythowncloud.config", "pythowncloud.db", "pythowncloud.infrastructure",
-    "pythowncloud.routers", "pythowncloud.helpers", "pythowncloud.main",
+    "pythowncloud.helpers", "pythowncloud.main",
 )
 MODULES = sorted(
     p for layer in ("domain", "application") for p in (PACKAGE / layer).rglob("*.py")

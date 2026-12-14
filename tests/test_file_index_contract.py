@@ -195,3 +195,21 @@ def test_remove_takes_exactly_those_entries(check):
     removed, paths, none = check(go)
     assert (removed, none) == (2, 0)
     assert paths == ["a/b/c.txt", "a_b/x.txt", "docs/a.txt"]  # what was in docs stays
+
+
+def test_is_empty(check):
+    async def go(index):
+        before = await index.is_empty()
+        await index.remove(await index.paths())
+        return before, await index.is_empty()
+    assert check(go) == (False, True)
+
+
+def test_unavailable_index_counts_as_empty(check):
+    async def go(index):
+        if isinstance(index, InMemoryFileIndex):
+            index.available = False
+        else:
+            await db.close_pool()
+        return await index.is_empty()
+    assert check(go) is True

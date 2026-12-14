@@ -76,6 +76,20 @@ class TestConfigureLogging:
         assert sum(isinstance(f, HealthAccessFilter) for f in access_filters) == 1
 
 
+def test_server_app_factory_sets_up_logging(restore_logging, monkeypatch, capsys):
+    """uvicorn --factory never runs entrypoint.py, so the factory must do it."""
+    from pythowncloud.infrastructure.fast_api import create_server_app
+
+    monkeypatch.setattr(settings, "log_level", "DEBUG")
+    create_server_app()
+
+    logging.getLogger("pythowncloud.s3").debug("seen")
+
+    assert "DEBUG pythowncloud.s3: seen" in capsys.readouterr().err
+    access_filters = logging.getLogger("uvicorn.access").filters
+    assert any(isinstance(f, HealthAccessFilter) for f in access_filters)
+
+
 class TestHealthAccessFilter:
     def test_drops_successful_health_check(self):
         assert HealthAccessFilter().filter(_access_record("/health", 200)) is False

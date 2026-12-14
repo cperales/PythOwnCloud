@@ -212,14 +212,13 @@ def test_parallel_hashing_indexes_the_same_rows(storage, monkeypatch):
 @pytest.fixture
 def client(storage, monkeypatch):
     import pythowncloud.main as main
-    import pythowncloud.routers.search as search
-
-    async def no_startup_scan():
+    import pythowncloud.infrastructure.fast_api as fast_api
+    
+    async def no_startup_scan(container=None):
         return {}
 
     monkeypatch.setattr(settings, "api_key", API_KEY)
-    monkeypatch.setattr(main, "run_scan", no_startup_scan)
-    monkeypatch.setattr(search, "_last_scan", None)
+    monkeypatch.setattr(fast_api, "run_scan", no_startup_scan)
     monkeypatch.setattr(thumbnails, "generate_thumbnail", FakeThumbnailer(delay=0))
     with TestClient(main.app) as test_client:
         yield test_client
@@ -234,7 +233,8 @@ def test_scan_status_reports_last_scan(client, storage):
     _make_files(storage, ["x.jpg", "y.txt"])
 
     before = client.get("/api/scan", headers=auth).json()
-    assert before == {"status": "idle", "last_scan": None}
+    assert before["status"] == "idle"
+    assert before["last_scan"]["result"] == {}  # the (stubbed) startup scan of an empty index
 
     assert client.post("/api/scan", headers=auth).status_code == 200
 

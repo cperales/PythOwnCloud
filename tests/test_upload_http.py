@@ -48,8 +48,9 @@ def storage(tmp_path_factory):
 @pytest.fixture(scope="module")
 def client(storage, tmp_path_factory):
     import pythowncloud.main as main
+    import pythowncloud.infrastructure.fast_api as fast_api
 
-    async def no_scan():
+    async def no_scan(container=None):
         return {}
 
     async def fake_thumbnail(source, dest, ext):
@@ -68,7 +69,7 @@ def client(storage, tmp_path_factory):
         mp.setattr(settings, "thumb_burst_threshold", 10_000)
         mp.setattr(thumbnails, "_burst_active", False)
         mp.setattr(thumbnails, "generate_thumbnail", fake_thumbnail)
-        mp.setattr(main, "run_scan", no_scan)
+        mp.setattr(fast_api, "run_scan", no_scan)
         with TestClient(main.app) as test_client:
             yield test_client
 

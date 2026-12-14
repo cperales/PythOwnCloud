@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from pythowncloud.config import settings
-from pythowncloud.routers.s3 import delete_object
+from pythowncloud.infrastructure.handlers.s3 import delete_object
 from test_s3_uploads import S3_ACCESS_KEY, S3_SECRET_KEY, _sign
 
 
@@ -157,7 +157,11 @@ class TestDeleteRoot:
     @pytest.mark.parametrize("key", [".", "/", "./", "photos/.."])
     def test_keys_resolving_to_root_are_refused(self, storage, stored, key):
         # HTTP clients normalise "." and ".." in URLs, so call the handler with the raw key
-        request = Request({"type": "http", "method": "DELETE", "query_string": b"", "headers": []})
+        import pythowncloud.main as main
+        request = Request({
+            "type": "http", "method": "DELETE", "query_string": b"", "headers": [],
+            "app": main.app,
+        })
 
         resp = asyncio.run(delete_object(key, request, _auth="test"))
 

@@ -21,8 +21,9 @@ BASIC = {"Authorization": "Basic " + base64.b64encode(f"admin:{PASSWORD}".encode
 def client(tmp_path_factory):
     """TestClient with a real database, so the rows can be inspected."""
     import pythowncloud.main as main
+    import pythowncloud.infrastructure.fast_api as fast_api
 
-    async def no_scan():
+    async def no_scan(container=None):
         return {}
 
     path = tmp_path_factory.mktemp("root-row")
@@ -33,7 +34,7 @@ def client(tmp_path_factory):
         mp.setattr(settings, "login_password_hash", hash_password(PASSWORD))
         mp.setattr(settings, "s3_access_key", S3_ACCESS_KEY)
         mp.setattr(settings, "s3_secret_key", S3_SECRET_KEY)
-        mp.setattr(main, "run_scan", no_scan)
+        mp.setattr(fast_api, "run_scan", no_scan)
         with TestClient(main.app) as test_client:
             yield test_client
 

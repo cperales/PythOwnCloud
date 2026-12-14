@@ -40,12 +40,13 @@ def storage(tmp_path_factory):
 def client(storage):
     """TestClient as a context manager, so lifespan opens the database."""
     import pythowncloud.main as main
+    import pythowncloud.infrastructure.fast_api as fast_api
 
-    async def no_scan():
+    async def no_scan(container=None):
         return {}
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(main, "run_scan", no_scan)
+        mp.setattr(fast_api, "run_scan", no_scan)
         with TestClient(main.app) as test_client:
             for key in KEYS:
                 assert _put(test_client, f"/storage/{key}", b"x").status_code == 200

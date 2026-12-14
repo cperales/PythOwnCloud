@@ -39,9 +39,9 @@ def storage(tmp_path, monkeypatch):
 @pytest.fixture
 def client(storage, monkeypatch):
     import pythowncloud.main as main
-    import pythowncloud.routers.search as search
-
-    async def no_startup_scan():
+    import pythowncloud.infrastructure.fast_api as fast_api
+    
+    async def no_startup_scan(container=None):
         return {}
 
     async def fake_thumbnail(source, dest, ext):
@@ -53,8 +53,7 @@ def client(storage, monkeypatch):
     monkeypatch.setattr(settings, "thumb_burst_threshold", 10_000)
     monkeypatch.setattr(thumbnails, "_burst_active", False)
     monkeypatch.setattr(thumbnails, "generate_thumbnail", fake_thumbnail)
-    monkeypatch.setattr(main, "run_scan", no_startup_scan)
-    monkeypatch.setattr(search, "_last_scan", None)
+    monkeypatch.setattr(fast_api, "run_scan", no_startup_scan)
     with TestClient(main.app) as test_client:
         yield test_client
 
@@ -208,3 +207,20 @@ def test_dangling_link_loses_its_row_and_webp_folders_are_fine(client, storage):
 
     assert result["errors"] == 0
     assert _paths(client) == ["album.webp", "album.webp/photo.jpg"]
+
+
+def test_rest_lists_a_linked_folder_and_normalises_the_path(client, storage):
+    (storage / "photos" / "sub").mkdir(parents=True)
+    (storage / "photos" / "a.jpg").write_bytes(b"a")
+    (storage / "latest").symlink_to("photos")
+    _scan(client)
+
+    def listed(url):
+        body = client.get(url, headers=AUTH).json()
+        return body["path"], sorted(item["path"] for item in body["items"])
+
+    photos = ("photos", ["photos/a.jpg", "photos/sub"])
+    assert listed("/files/latest/") == photos
+    assert listed("/files/photos//") == photos
+    assert listed("/files/photos//sub/") == ("photos/sub", [])
+    assert listed("/files/")[0] == "."

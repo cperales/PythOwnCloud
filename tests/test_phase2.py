@@ -189,12 +189,13 @@ class TestPhase1WithDB:
         # Listings come only from the database (the REST disk fallback is gone, #36),
         # so start the app to open one.
         import pythowncloud.main as main
+        import pythowncloud.infrastructure.fast_api as fast_api
 
-        async def no_scan():
+        async def no_scan(container=None):
             return {}
 
         monkeypatch.setattr(config.settings, "db_path_dir", str(tmp_path))
-        monkeypatch.setattr(main, "run_scan", no_scan)
+        monkeypatch.setattr(fast_api, "run_scan", no_scan)
         with client_no_db:
             client_no_db.put(
                 "/files/p2fs/test.txt",

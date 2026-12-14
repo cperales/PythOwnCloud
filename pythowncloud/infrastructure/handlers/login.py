@@ -8,11 +8,10 @@ from fastapi.templating import Jinja2Templates
 
 from pythowncloud.config import settings
 from pythowncloud.auth import verify_password, create_session
-import pythowncloud.db as db
 
 logger = logging.getLogger(__name__)
 
-TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
+TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 router = APIRouter()
@@ -38,13 +37,13 @@ async def login(request: Request, password: str = Form(...)):
             {"request": request, "error": "Invalid password", "show_logout": False},
             status_code=401,
         )
-    if db.get_pool() is None:
+    if not request.app.state.container.sessions.available:
         return templates.TemplateResponse(
             "login.html",
             {"request": request, "error": "Database not configured", "show_logout": False},
             status_code=503,
         )
-    token = await create_session()
+    token = await create_session(request)
     redirect = RedirectResponse(url="/browse/", status_code=303)
     redirect.set_cookie(
         key="session",
@@ -58,9 +57,9 @@ async def login(request: Request, password: str = Form(...)):
 
 
 @router.post("/logout", include_in_schema=False)
-async def logout(session: str | None = Cookie(default=None)):
+async def logout(request: Request, session: str | None = Cookie(default=None)):
     if session:
-        await db.delete_session(session)
+        await request.app.state.container.sessions.delete(session)
     redirect = RedirectResponse(url="/login", status_code=303)
     redirect.delete_cookie("session")
     return redirect

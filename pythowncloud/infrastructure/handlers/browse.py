@@ -16,12 +16,12 @@ import pythowncloud.thumbnails as thumbnails
 
 logger = logging.getLogger(__name__)
 
-TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
+TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 router = APIRouter()
 
-FAVICON = Path(__file__).parent.parent / "static" / "favicon-32.png"
+FAVICON = Path(__file__).parent.parent.parent / "static" / "favicon-32.png"
 
 
 @router.get("/favicon.ico", include_in_schema=False)

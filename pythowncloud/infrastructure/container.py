@@ -1,8 +1,11 @@
 """Wiring: which adapters the server uses. Hand-written, no DI framework."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from pythowncloud.application.services import (
     ListingService,
@@ -16,6 +19,7 @@ from pythowncloud.domain.repositories import (
     FileIndex,
     ListingCache,
     MultipartStore,
+    SessionStore,
     Staging,
     Thumbnails,
 )
@@ -34,6 +38,27 @@ class Container:
     uploads: UploadService
     multipart: MultipartService
     reconcile: ReconcileService
+    sessions: SessionStore
+    scan_running: bool = False
+    last_scan: dict | None = None
+    startup_hook: Callable[["Container"], Awaitable[None]] | None = None
+    shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None
+    cleanup_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+
+    async def startup(self) -> None:
+        """Open the adapters' resources. The in-memory container has none."""
+        if self.startup_hook is not None:
+            await self.startup_hook(self)
+
+    async def shutdown(self) -> None:
+        """Stop background work and close the adapters' resources."""
+        if self.cleanup_task is not None:
+            self.cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.cleanup_task
+            self.cleanup_task = None
+        if self.shutdown_hook is not None:
+            await self.shutdown_hook(self)
 
     @classmethod
     def build(
@@ -44,7 +69,10 @@ class Container:
         staging: Staging,
         multipart_store: MultipartStore,
         thumbnails: Thumbnails,
+        sessions: SessionStore,
         subscribers: tuple[Subscriber, ...] = (),
+        startup_hook: Callable[["Container"], Awaitable[None]] | None = None,
+        shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None,
     ) -> "Container":
         """Wire the services. The listing cache always follows the events;
         subscribers adds more (the server adds thumbnails)."""
@@ -63,7 +91,32 @@ class Container:
             uploads=uploads,
             multipart=MultipartService(multipart_store, uploads),
             reconcile=ReconcileService(index, blobs, thumbnails, events),
+            sessions=sessions,
+            startup_hook=startup_hook,
+            shutdown_hook=shutdown_hook,
         )
+
+
+async def _start_server(container: Container) -> None:
+    """Open the DB, create the schema and cache dirs, start upload cleanup."""
+    import pythowncloud.db as db
+    from pythowncloud.config import settings
+    from pythowncloud.infrastructure.repositories.local_staging import periodic_upload_cleanup
+
+    await db.create_pool()
+    await db.init_schema()
+    # Ensure upload staging and thumbnail directories exist
+    # (both may live on separate, faster storage via POC_TUS_UPLOAD_DIR / POC_THUMBNAILS_DIR)
+    settings.tus_upload_path.mkdir(parents=True, exist_ok=True)
+    settings.thumbnails_path.mkdir(parents=True, exist_ok=True)
+    # Schedule recurring cleanup of abandoned uploads as a background task
+    container.cleanup_task = asyncio.create_task(periodic_upload_cleanup())
+
+
+async def _stop_server(container: Container) -> None:
+    import pythowncloud.db as db
+
+    await db.close_pool()
 
 
 def build_default_container() -> Container:
@@ -75,6 +128,7 @@ def build_default_container() -> Container:
     from pythowncloud.infrastructure.repositories.local_staging import LocalStaging
     from pythowncloud.infrastructure.repositories.local_thumbnails import LocalThumbnails
     from pythowncloud.infrastructure.repositories.sqlite_index import SqliteFileIndex
+    from pythowncloud.infrastructure.repositories.sqlite_sessions import SqliteSessionStore
     from pythowncloud.infrastructure.repositories.ttl_cache import TTLListingCache
 
     return Container.build(
@@ -84,7 +138,33 @@ def build_default_container() -> Container:
         staging=LocalStaging(),
         multipart_store=LocalMultipartStore(),
         thumbnails=LocalThumbnails(),
+        sessions=SqliteSessionStore(),
         subscribers=(thumbnail_subscriber,),
+        startup_hook=_start_server,
+        shutdown_hook=_stop_server,
+    )
+
+
+def build_memory_container() -> Container:
+    """In-memory adapters: no disk, no database, no cleanup task."""
+    from pythowncloud.infrastructure.repositories.memory import (
+        InMemoryBlobStore,
+        InMemoryFileIndex,
+        InMemoryMultipartStore,
+        InMemorySessionStore,
+        InMemoryStaging,
+        InMemoryThumbnails,
+    )
+    from pythowncloud.infrastructure.repositories.ttl_cache import TTLListingCache
+
+    return Container.build(
+        index=InMemoryFileIndex(),
+        blobs=InMemoryBlobStore(),
+        listing_cache=TTLListingCache(),
+        staging=InMemoryStaging(),
+        multipart_store=InMemoryMultipartStore(),
+        thumbnails=InMemoryThumbnails(),
+        sessions=InMemorySessionStore(),
     )
 
 

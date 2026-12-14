@@ -124,6 +124,9 @@ class InMemoryFileIndex:
     async def paths(self) -> list[str]:
         return list(self.entries) if self.available else []
 
+    async def is_empty(self) -> bool:
+        return not self.available or not self.entries
+
     def _tree(self, path: str) -> list[str]:
         return [p for p in self.entries if p == path or _under(p, path) is not None]
 
@@ -330,6 +333,37 @@ class InMemoryMultipartStore:
 
     async def discard(self, upload_id: str) -> None:
         self.uploads.pop(upload_id, None)
+
+
+class InMemorySessionStore:
+    """A SessionStore in a dict."""
+
+    available = True
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, datetime] = {}
+
+    async def create(self, token: str, expires_at: datetime) -> None:
+        self.sessions[token] = expires_at
+
+    async def valid(self, token: str) -> bool:
+        expires_at = self.sessions.get(token)
+        if expires_at is None:
+            return False
+        if expires_at <= _now():
+            del self.sessions[token]
+            return False
+        return True
+
+    async def delete(self, token: str) -> None:
+        self.sessions.pop(token, None)
+
+    async def purge_expired(self) -> int:
+        now = _now()
+        expired = [token for token, expires_at in self.sessions.items() if expires_at <= now]
+        for token in expired:
+            del self.sessions[token]
+        return len(expired)
 
 
 class InMemoryThumbnails:

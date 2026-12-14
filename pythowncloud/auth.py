@@ -7,12 +7,11 @@ import base64
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Cookie, HTTPException, Security, Header
+from fastapi import Cookie, HTTPException, Security, Header, Request
 from fastapi.security import APIKeyHeader
 
 from pythowncloud.config import settings
 from pythowncloud.passwords import verify_password as _verify_password
-import pythowncloud.db as db
 
 # ─── API key auth (Phase 1, unchanged) ─────────────────────────────────────────
 
@@ -36,25 +35,28 @@ def verify_password(plain: str) -> bool:
     return _verify_password(plain, settings.login_password_hash)
 
 
-async def create_session() -> str:
+async def create_session(request: Request) -> str:
     """Generate a session token, persist it, return the token."""
     token = secrets.token_urlsafe(32)
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.session_ttl_days)
-    await db.create_session(token, expires_at)
+    await request.app.state.container.sessions.create(token, expires_at)
     return token
 
 
-async def verify_session(session: str | None = Cookie(default=None)) -> str:
+async def verify_session(
+    request: Request,
+    session: str | None = Cookie(default=None),
+) -> str:
     """
     FastAPI dependency for session-protected endpoints.
     Redirects to /login (307) when no valid session is present.
     """
     if session is None:
         raise HTTPException(status_code=307, headers={"Location": "/login"})
-    if db.get_pool() is None:
+    sessions = request.app.state.container.sessions
+    if not sessions.available:
         raise HTTPException(status_code=503, detail="Database unavailable")
-    row = await db.get_session(session)
-    if row is None:
+    if not await sessions.valid(session):
         raise HTTPException(status_code=307, headers={"Location": "/login"})
     return session
 
@@ -62,6 +64,7 @@ async def verify_session(session: str | None = Cookie(default=None)) -> str:
 # ─── Combined auth (Phase 3) ───────────────────────────────────────────────
 
 async def verify_api_key_or_session(
+    request: Request,
     api_key: str | None = Security(API_KEY_HEADER),
     session: str | None = Cookie(default=None),
 ) -> str:
@@ -74,9 +77,9 @@ async def verify_api_key_or_session(
         return api_key
 
     # Fall back to session cookie
-    if session is not None and db.get_pool() is not None:
-        row = await db.get_session(session)
-        if row is not None:
+    if session is not None:
+        sessions = request.app.state.container.sessions
+        if sessions.available and await sessions.valid(session):
             return session
 
     raise HTTPException(status_code=401, detail="Valid API key or session required")

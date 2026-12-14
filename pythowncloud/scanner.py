@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from pythowncloud.config import settings
-import pythowncloud.db as db
 from pythowncloud.infrastructure.container import default_container
+
+if TYPE_CHECKING:
+    from pythowncloud.infrastructure.container import Container
 
 logger = logging.getLogger(__name__)
 
@@ -19,19 +23,21 @@ logger = logging.getLogger(__name__)
 _QUEUE_MAXSIZE = 256
 
 
-async def run_scan() -> dict:
+async def run_scan(container: "Container | None" = None) -> dict:
     """Scan the storage directory. Returns a summary dict."""
-    if not default_container.index.available:
+    if container is None:
+        container = default_container
+    if not container.index.available:
         logger.warning("Scan requested but DB pool is not available")
         return {"error": "Database unavailable"}
 
     started = time.monotonic()
-    counts = await default_container.reconcile.run(
+    counts = await container.reconcile.run(
         hash_workers=settings.scan_hash_workers,
         thumb_workers=settings.thumb_max_concurrent,
         queue_size=_QUEUE_MAXSIZE,
     )
-    purged = await db.purge_expired_sessions()
+    purged = await container.sessions.purge_expired()
 
     duration = round(time.monotonic() - started, 1)
     logger.info(
@@ -49,3 +55,26 @@ async def run_scan() -> dict:
         "errors": counts["errors"],
         "sessions_purged": purged,
     }
+
+
+async def run_and_record(
+    container: "Container", scan: "Callable[[Container], Awaitable[dict]]"
+) -> None:
+    """Run scan and keep its outcome for ``GET /api/scan``.
+
+    The caller sets ``container.scan_running`` first, so no other scan can start
+    in between; it is cleared here.
+    """
+    try:
+        try:
+            result = await scan(container)
+        except Exception as e:
+            logger.exception("Scan failed")
+            result = {"error": f"{type(e).__name__}: {e}"}
+        # Recorded before the flag clears, so "idle" always comes with this scan's result.
+        container.last_scan = {
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "result": result,
+        }
+    finally:
+        container.scan_running = False

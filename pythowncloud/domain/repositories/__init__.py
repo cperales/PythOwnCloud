@@ -6,6 +6,7 @@ from pythowncloud.domain.repositories.ports import (
     FileIndex,
     ListingCache,
     MultipartStore,
+    SessionStore,
     StagedFile,
     Staging,
     Thumbnails,
@@ -14,5 +15,5 @@ from pythowncloud.domain.repositories.ports import (
 
 __all__ = [
     "BlobStat", "BlobStore", "EventPublisher", "FileIndex", "ListingCache",
-    "MultipartStore", "StagedFile", "Staging", "Thumbnails", "UploadedPart",
+    "MultipartStore", "SessionStore", "StagedFile", "Staging", "Thumbnails", "UploadedPart",
 ]

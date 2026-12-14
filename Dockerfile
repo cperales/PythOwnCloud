@@ -7,13 +7,16 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Install Python deps (cached layer)
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install the server dependencies from the metadata with an empty package, so
+# this layer stays cached on the Pi when only the code changes.
+COPY pyproject.toml ./
+RUN mkdir -p pythowncloud && touch pythowncloud/__init__.py && \
+    pip install --no-cache-dir '.[server]'
 
-# Copy app code
+# Copy app code and reinstall it without touching the dependencies
 COPY pythowncloud/ ./pythowncloud/
 COPY entrypoint.py .
+RUN pip install --no-cache-dir --no-deps .
 
 # Create default data dir
 RUN mkdir -p /data

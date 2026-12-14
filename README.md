@@ -10,18 +10,47 @@ So I decided to build my own server in Python. This project is about building a 
 - Periodically upload photos and videos from my mobile phone.
 - View photos and videos from my computers (Windows and Linux).
 
+## Installation
+
+With Docker (the deployed server; same env vars, database and data paths as before):
+
+```bash
+docker compose up -d --build
+```
+
+From source with Python 3.12+:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install '.[server]'            # FastAPI, uvicorn, SQLite driver, templates/static
+```
+
+The core (`pythowncloud.domain` and `pythowncloud.application`) has no third-party dependencies and can be installed on its own with `pip install .`. For development, install the test extra too:
+
+```bash
+pip install -e '.[server,test]'
+pytest
+```
+
+The repository runs with `uvicorn entrypoint:app`. An installed package (outside the repo) starts with the app factory:
+
+```bash
+uvicorn --factory pythowncloud.infrastructure.fast_api:create_server_app --host 0.0.0.0 --port 8000 --workers 1
+```
+
 ## Quick Start
 
 ```bash
 # 1. Generate an API key
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
-# 2. Generate a password hash for the web UI
-python3 -c "import hashlib, getpass; p=getpass.getpass(); print(hashlib.sha256(p.encode()).hexdigest())"
+# 2. Generate a password hash for the web UI (scrypt)
+python3 -c "import getpass; from pythowncloud.passwords import hash_password; print(hash_password(getpass.getpass()))"
 
 # 3. Create .env from template
 cp .env.example .env
-# Edit .env and set your POC_API_KEY and POC_LOGIN_PASSWORD_HASH
+# Edit .env and set your POC_API_KEY, POC_LOGIN_PASSWORD_HASH and POC_S3_SECRET_KEY
 
 # 4. Adjust docker-compose.yml volume path to your external drive
 
@@ -217,7 +246,7 @@ Copy `.env.example` to `.env` and adjust as needed.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `POC_API_KEY` | API key for REST access | required |
-| `POC_LOGIN_PASSWORD_HASH` | SHA-256 hash of web UI / WebDAV password | required |
+| `POC_LOGIN_PASSWORD_HASH` | scrypt hash of web UI / WebDAV password (`pythowncloud.passwords.hash_password`) | required |
 | `POC_DATA_FOLDER` | Host directory to mount as storage | required |
 | `POC_STORAGE_PATH` | Storage path inside container | `/data` |
 | `POC_DB_PATH_DIR` | Directory for the SQLite database (separate from storage) | same as storage |
@@ -272,6 +301,14 @@ sudo tailscale set --snat-subnet-routes=false
 - Alternatives: `network_mode: host` in `docker-compose.yml` (gives up network isolation), or, behind a reverse proxy, `--proxy-headers --forwarded-allow-ips=...` on uvicorn.
 
 ## Architecture
+
+The server is split into hexagonal layers:
+
+- `pythowncloud/domain/` — entities, events, exceptions and ports (`FileIndex`, `BlobStore`, `Staging`, `MultipartStore`, `Thumbnails`, `ListingCache`, `SessionStore`, `EventPublisher`); standard library only.
+- `pythowncloud/application/` — use cases (`ListingService`, `StorageService`, `UploadService`, `MultipartService`, `ReconcileService`) and path validators; standard library + domain only.
+- `pythowncloud/infrastructure/` — SQLite, local-disk and in-memory adapters, the event bus, HTTP handlers (`handlers/`), XML builders (`schemas/`), `container.py` wiring and `fast_api.py` with `create_app(container=None)`. `pythowncloud/main.py` is just `app = create_app()`.
+
+`build_default_container()` wires SQLite and the local disk; `build_memory_container()` wires in-memory adapters, so `create_app(container)` can serve listing, upload, delete, move, copy, search and login without a database or disk. Downloads still read `POC_STORAGE_PATH` through `safe_path`, and auth reads settings, so an in-memory app does not serve file contents.
 
 ```
 ┌──────────────────────────────────────────────────────────┐

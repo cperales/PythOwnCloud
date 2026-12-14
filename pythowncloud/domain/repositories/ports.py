@@ -65,6 +65,10 @@ class FileIndex(Protocol):
         """The path of every entry."""
         ...
 
+    async def is_empty(self) -> bool:
+        """Whether the index has no entries (a fresh database)."""
+        ...
+
     # Writes. While the index is not available they do nothing.
 
     async def upsert(self, entry: Entry) -> None:
@@ -86,6 +90,31 @@ class FileIndex(Protocol):
 
     async def copy(self, source: str, dest: str) -> None:
         """Copy every entry under source (not source itself) to the same place under dest."""
+        ...
+
+
+class SessionStore(Protocol):
+    """Login sessions: token -> expiry."""
+
+    @property
+    def available(self) -> bool:
+        """False while the store cannot be reached. Checks then fail."""
+        ...
+
+    async def create(self, token: str, expires_at: datetime) -> None:
+        """Remember token until expires_at."""
+        ...
+
+    async def valid(self, token: str) -> bool:
+        """Whether token exists and has not expired."""
+        ...
+
+    async def delete(self, token: str) -> None:
+        """Forget token. No error when it does not exist."""
+        ...
+
+    async def purge_expired(self) -> int:
+        """Remove every expired session. Returns how many there were."""
         ...
 
 
