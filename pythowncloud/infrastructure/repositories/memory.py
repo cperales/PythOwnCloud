@@ -124,6 +124,9 @@ class InMemoryFileIndex:
     async def paths(self) -> list[str]:
         return list(self.entries) if self.available else []
 
+    async def is_empty(self) -> bool:
+        return not self.entries
+
     def _tree(self, path: str) -> list[str]:
         return [p for p in self.entries if p == path or _under(p, path) is not None]
 

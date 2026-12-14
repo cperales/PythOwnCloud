@@ -26,7 +26,6 @@ from pythowncloud.infrastructure.handlers.dependencies import (
     get_storage_service,
     get_upload_service,
 )
-import pythowncloud.db as db
 
 logger = logging.getLogger(__name__)
 
@@ -34,13 +33,14 @@ router = APIRouter()
 
 
 @router.get("/health")
-async def health():
+async def health(request: Request):
     storage = get_storage()
+    container = request.app.state.container
     return {
         "status": "ok",
         "storage": str(storage),
         "writable": os.access(storage, os.W_OK),
-        "db": db.get_pool() is not None,
+        "db": container.index.available,
     }
 
 
@@ -58,15 +58,18 @@ async def get_file(
     _key: str = Depends(verify_api_key_or_session),
     listing: ListingService = Depends(get_listing),
 ):
-    target = safe_path(file_path)
-    if not target.exists():
+    rel = file_path.strip("/")
+    try:
+        entries = await listing.list_folder(rel)
+    except NotAFolder:
+        pass  # a file: download it below
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFound:
         raise HTTPException(status_code=404, detail="Not found")
-    if target.is_dir():
-        rel = str(target.relative_to(get_storage()))
-        try:
-            entries = await listing.list_folder(rel)
-        except StorageError:
-            raise HTTPException(status_code=404, detail="Not found")
+    except StorageError:
+        raise HTTPException(status_code=404, detail="Not found")
+    else:
         items = [
             FileInfo(
                 name=e.name,
@@ -79,6 +82,9 @@ async def get_file(
             for e in entries
         ]
         return DirectoryListing(path=rel, items=items, total=len(items))
+    target = safe_path(file_path)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return DisconnectAwareFileResponse(path=str(target), media_type=media_type, filename=target.name)
 

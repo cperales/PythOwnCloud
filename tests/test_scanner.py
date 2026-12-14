@@ -212,14 +212,13 @@ def test_parallel_hashing_indexes_the_same_rows(storage, monkeypatch):
 @pytest.fixture
 def client(storage, monkeypatch):
     import pythowncloud.main as main
-    import pythowncloud.infrastructure.handlers.search as search
-
-    async def no_startup_scan():
+    import pythowncloud.infrastructure.fast_api as fast_api
+    
+    async def no_startup_scan(container=None):
         return {}
 
     monkeypatch.setattr(settings, "api_key", API_KEY)
-    monkeypatch.setattr(main, "run_scan", no_startup_scan)
-    monkeypatch.setattr(search, "_last_scan", None)
+    monkeypatch.setattr(fast_api, "run_scan", no_startup_scan)
     monkeypatch.setattr(thumbnails, "generate_thumbnail", FakeThumbnailer(delay=0))
     with TestClient(main.app) as test_client:
         yield test_client

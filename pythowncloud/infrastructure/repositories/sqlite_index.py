@@ -76,6 +76,9 @@ class SqliteFileIndex:
     async def paths(self) -> list[str]:
         return await db.all_paths()
 
+    async def is_empty(self) -> bool:
+        return await db.is_empty()
+
     async def upsert(self, entry: Entry) -> None:
         if entry.is_dir:
             await db.upsert_file(

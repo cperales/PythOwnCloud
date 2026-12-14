@@ -35,7 +35,6 @@ from pythowncloud.domain.exceptions import (
     StorageError,
     TooLarge,
 )
-from pythowncloud.infrastructure.container import default_container
 from pythowncloud.infrastructure.handlers.dependencies import (
     get_listing,
     get_multipart_service,
@@ -771,9 +770,8 @@ async def _list_parts(key: str, upload_id: str, multipart: MultipartService) -> 
 
 
 def _storage_service(request: Request) -> StorageService:
-    """The app's StorageService; the server's own when the handler is called without an app."""
-    app = request.scope.get("app")
-    return app.state.container.storage if app is not None else default_container.storage
+    """The app's StorageService."""
+    return request.app.state.container.storage
 
 
 def _continuation_token(key: str) -> str:

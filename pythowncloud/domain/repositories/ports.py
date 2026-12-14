@@ -65,6 +65,10 @@ class FileIndex(Protocol):
         """The path of every entry."""
         ...
 
+    async def is_empty(self) -> bool:
+        """Whether the index has no entries (a fresh database)."""
+        ...
+
     # Writes. While the index is not available they do nothing.
 
     async def upsert(self, entry: Entry) -> None:

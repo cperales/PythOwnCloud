@@ -157,7 +157,11 @@ class TestDeleteRoot:
     @pytest.mark.parametrize("key", [".", "/", "./", "photos/.."])
     def test_keys_resolving_to_root_are_refused(self, storage, stored, key):
         # HTTP clients normalise "." and ".." in URLs, so call the handler with the raw key
-        request = Request({"type": "http", "method": "DELETE", "query_string": b"", "headers": []})
+        import pythowncloud.main as main
+        request = Request({
+            "type": "http", "method": "DELETE", "query_string": b"", "headers": [],
+            "app": main.app,
+        })
 
         resp = asyncio.run(delete_object(key, request, _auth="test"))
 
