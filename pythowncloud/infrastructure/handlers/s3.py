@@ -6,6 +6,9 @@ Implements AWS Signature V4 auth and a subset of S3 operations:
 - Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjects (V1 and V2),
   DeleteBucket (always refused: the bucket is the storage root), DeleteObjects
 - Multipart upload: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload
+
+PutObject and UploadPart bodies sent with aws-chunked framing (x-amz-content-sha256:
+STREAMING-*, the aws CLI v2 default) are decoded by s3_chunked while they stream.
 """
 
 import asyncio
@@ -17,6 +20,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
+from typing import AsyncIterable
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -46,6 +50,14 @@ from pythowncloud.config import settings
 from pythowncloud.helpers import declared_content_length, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
 from pythowncloud.s3_auth import verify_s3_auth
+from pythowncloud.s3_chunked import (
+    CHUNKED,
+    UNSUPPORTED,
+    AwsChunkedDecoder,
+    ChunkedBodyError,
+    announced_trailers,
+    chunked_mode,
+)
 from pythowncloud.infrastructure.schemas.s3_xml import (
     build_abort_multipart,
     build_complete_multipart,
@@ -116,15 +128,20 @@ def _verify_payload(
     sha256_hex: str | None,
     md5_hex: str,
     key: str,
+    *,
+    decoder: AwsChunkedDecoder | None = None,
 ) -> tuple[str, str] | None:
     """Verify the received body against declared metadata.
 
     Returns an (S3 error code, message) pair if verification fails, or None on success.
-    Checks:
-    - Content-Length vs actual bytes received
+    size, sha256_hex and md5_hex describe the stored bytes (decoded, for an
+    aws-chunked body: pass its decoder). Checks:
+    - Content-Length vs bytes received (the framed size for aws-chunked)
+    - x-amz-decoded-content-length vs size (aws-chunked only)
     - x-amz-content-sha256 (real digests only, not UNSIGNED-PAYLOAD/STREAMING-*);
       requires sha256_hex to have been computed (see _has_real_sha256)
     - Content-MD5 (when present)
+    - aws-chunked trailer checksums
     """
     # 1. Content-Length check
     try:
@@ -132,12 +149,27 @@ def _verify_payload(
     except ValueError:
         logger.warning("Invalid Content-Length header for %s: %r", key, request.headers.get("content-length"))
         return "InvalidArgument", "Invalid Content-Length header"
-    if declared is not None and size != declared:
+    received = decoder.raw_size if decoder else size
+    if declared is not None and received != declared:
         logger.warning(
             "Content-Length mismatch for %s: declared=%d, received=%d",
-            key, declared, size,
+            key, declared, received,
         )
-        return "IncompleteBody", f"Expected {declared} bytes but received {size} bytes"
+        return "IncompleteBody", f"Expected {declared} bytes but received {received} bytes"
+
+    # 1b. Decoded length of an aws-chunked body
+    if decoder:
+        decoded = request.headers.get("x-amz-decoded-content-length")
+        if decoded is not None:
+            if not decoded.strip().isdigit():
+                logger.warning("Invalid x-amz-decoded-content-length for %s: %r", key, decoded)
+                return "InvalidArgument", "Invalid x-amz-decoded-content-length header"
+            if size != int(decoded):
+                logger.warning(
+                    "Decoded length mismatch for %s: declared=%s, received=%d",
+                    key, decoded.strip(), size,
+                )
+                return "IncompleteBody", f"Expected {int(decoded)} bytes but received {size} bytes"
 
     # 2. x-amz-content-sha256 check (only real digests)
     if _has_real_sha256(request):
@@ -170,7 +202,33 @@ def _verify_payload(
             )
             return "BadDigest", "The Content-MD5 you specified did not match what we received."
 
+    # 4. Trailer checksums (aws-chunked)
+    if decoder:
+        return decoder.checksum_error(sha256_hex)
+
     return None
+
+
+def _request_body(request: Request) -> tuple[AsyncIterable[bytes], AwsChunkedDecoder | None]:
+    """The upload body to receive, with any aws-chunked framing removed (issue #46).
+
+    Call only when chunked_mode is not UNSUPPORTED.
+    """
+    if chunked_mode(request.headers) == CHUNKED:
+        decoder = AwsChunkedDecoder(request.stream(), announced=announced_trailers(request.headers))
+        return decoder.chunks(), decoder
+    return request.stream(), None
+
+
+def _not_implemented_response(request: Request, key: str) -> Response:
+    """501 for an aws-chunked variant we can't decode (rather than store it framed)."""
+    payload = request.headers.get("x-amz-content-sha256", "")
+    logger.warning("Refused S3 upload of %s: unsupported x-amz-content-sha256 %s", key, payload)
+    return Response(
+        content=build_error("NotImplemented", f"x-amz-content-sha256 {payload} is not supported", key=key),
+        media_type="application/xml",
+        status_code=501,
+    )
 
 
 def _verification_failed_response(error: tuple[str, str], key: str) -> Response:
@@ -367,8 +425,9 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
     # Simple PUT: single-file upload
     now = datetime.now(timezone.utc)
     content_sha256 = request.headers.get("x-amz-content-sha256", "(none)")
-    logger.info("S3 PUT received [%02d:%02d:%02d]: key=%s, content-length=%s, content-sha256=%s",
-                now.hour, now.minute, now.second, key, request.headers.get("content-length"), content_sha256)
+    logger.info("S3 PUT received [%02d:%02d:%02d]: key=%s, content-length=%s, decoded-content-length=%s, content-sha256=%s",
+                now.hour, now.minute, now.second, key, request.headers.get("content-length"),
+                request.headers.get("x-amz-decoded-content-length"), content_sha256)
     try:
         # A directory marker (trailing slash) creates an empty folder
         if key.endswith("/"):
@@ -403,16 +462,19 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
 
 async def _put_file(key: str, request: Request, uploads: UploadService) -> Response:
     """A single-request PutObject of a file."""
+    if chunked_mode(request.headers) == UNSUPPORTED:
+        return _not_implemented_response(request, key)
     try:
         # Only a directory marker may name the root; a file upload must not replace it
         await uploads.check_target(key)
+        body, decoder = _request_body(request)
         # Stream to a staged file: an interrupted upload must never touch an existing object
         async with uploads.staged() as staged:
             async with _upload_slot(_slots(request)):
-                await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
+                await uploads.receive(staged, body, max_bytes=settings.max_upload_bytes)
 
             # Verify the received body against declared metadata
-            error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key)
+            error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key, decoder=decoder)
             if error:
                 return _verification_failed_response(error, key)
 
@@ -421,6 +483,9 @@ async def _put_file(key: str, request: Request, uploads: UploadService) -> Respo
             stored = await uploads.store(staged, key)
     except UploadBusy:
         return _slow_down_response(key)
+    except ChunkedBodyError as e:
+        logger.warning("Malformed aws-chunked body for %s: %s", key, e.message)
+        return _verification_failed_response((e.code, e.message), key)
     except ClientDisconnect:
         logger.warning("Client disconnected during S3 PUT for %s (content-sha256=%s)", key, request.headers.get("x-amz-content-sha256"))
         return Response(
@@ -701,17 +766,21 @@ async def _upload_part(
     """PUT ?partNumber=N&uploadId=X — upload a part."""
     content_sha256 = request.headers.get("x-amz-content-sha256", "(none)")
     logger.info("S3 part upload: part_number=%d, upload_id=%s, content-sha256=%s", part_number, upload_id, content_sha256)
+    if chunked_mode(request.headers) == UNSUPPORTED:
+        return _not_implemented_response(request, key)
     try:
         await multipart.parts(upload_id)  # refuse an unknown upload before reading the body
 
+        body, decoder = _request_body(request)
+        # Only pay for SHA-256 (costly on the Pi 3 CPU) when the client sent a real digest
+        sha256 = _has_real_sha256(request) or bool(decoder and decoder.wants_sha256)
         try:
-            # Only pay for SHA-256 (costly on the Pi 3 CPU) when the client sent a real digest
-            async with uploads.staged(sha256=_has_real_sha256(request)) as staged:
+            async with uploads.staged(sha256=sha256) as staged:
                 async with _upload_slot(_slots(request)):
-                    await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
+                    await uploads.receive(staged, body, max_bytes=settings.max_upload_bytes)
 
                 # Verify the received part against declared metadata
-                error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key)
+                error = _verify_payload(request, staged.size, staged.sha256, staged.md5, key, decoder=decoder)
                 if error:
                     return _verification_failed_response(error, key)
                 await multipart.save_part(upload_id, part_number, staged)
@@ -719,6 +788,9 @@ async def _upload_part(
             return _slow_down_response(key)
         except TooLarge as e:
             return _upload_error_response(e, key)
+        except ChunkedBodyError as e:
+            logger.warning("Malformed aws-chunked part body for %s: %s", upload_id, e.message)
+            return _verification_failed_response((e.code, e.message), key)
         except ClientDisconnect:
             logger.warning("Client disconnected during S3 part upload for %s (content-sha256=%s)", upload_id, request.headers.get("x-amz-content-sha256"))
             return Response(
