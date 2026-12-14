@@ -3,13 +3,15 @@ S3-compatible API router — endpoints under /storage/ (single hardcoded bucket)
 
 Implements AWS Signature V4 auth and a subset of S3 operations:
 - Single-object: GET, PUT, HEAD, DELETE
-- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjects (V1 and V2)
+- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjects (V1 and V2),
+  DeleteBucket (always refused: the bucket is the storage root), DeleteObjects
 - Multipart upload: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload
 """
 
 import asyncio
 import base64
 import binascii
+import hashlib
 import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -49,11 +51,13 @@ from pythowncloud.infrastructure.schemas.s3_xml import (
     build_complete_multipart,
     build_copy_object,
     build_error,
+    build_delete_result,
     build_error_with_details,
     build_initiate_multipart,
     build_list_buckets,
     build_list_objects_v2,
     build_list_parts,
+    parse_delete_objects,
     placeholder_etag,
 )
 
@@ -215,6 +219,108 @@ async def get_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
             media_type="application/xml",
         )
     return await _list_objects_v2(request)
+
+
+@router.delete("/storage")
+async def delete_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
+    """DELETE /storage — DeleteBucket. The bucket is the storage root: always refused."""
+    async for _ in request.stream():
+        pass
+    try:
+        has_files = bool(await get_listing(request).list_files_under("", limit=1))
+    except Exception as e:
+        logger.error("S3 DeleteBucket error: %s", e, exc_info=True)
+        return Response(
+            content=build_error("InternalError", "Failed to check the bucket"),
+            media_type="application/xml",
+            status_code=500,
+        )
+    if has_files:
+        return Response(
+            content=build_error("BucketNotEmpty", "The bucket you tried to delete is not empty"),
+            media_type="application/xml",
+            status_code=409,
+        )
+    return Response(
+        content=build_error("AccessDenied", "The storage bucket cannot be deleted"),
+        media_type="application/xml",
+        status_code=403,
+    )
+
+
+@router.post("/storage")
+async def post_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
+    """POST /storage?delete — DeleteObjects."""
+    if "delete" in request.query_params:
+        return await _delete_objects(request, _storage_service(request))
+    return Response(
+        content=build_error("InvalidArgument", "Invalid POST parameters"),
+        media_type="application/xml",
+        status_code=400,
+    )
+
+
+# Plenty for 1000 keys of up to 1024 bytes each, with their XML around them
+_DELETE_OBJECTS_MAX_BODY = 2 * 1024 * 1024
+_DELETE_OBJECTS_MAX_KEYS = 1000
+
+
+def _malformed_xml_response(message: str) -> Response:
+    return Response(
+        content=build_error("MalformedXML", message),
+        media_type="application/xml",
+        status_code=400,
+    )
+
+
+async def _delete_objects(request: Request, storage: StorageService) -> Response:
+    """POST ?delete — delete up to 1000 keys listed in a <Delete> body.
+
+    Each key is deleted like DeleteObject: a missing key is reported as
+    deleted (as S3 does), and a folder key removes the folder.
+    """
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _DELETE_OBJECTS_MAX_BODY:
+            return _malformed_xml_response("The request body is too large")
+
+    sha256 = hashlib.sha256(body).hexdigest() if _has_real_sha256(request) else None
+    error = _verify_payload(request, len(body), sha256, hashlib.md5(body).hexdigest(), key="")
+    if error:
+        return _verification_failed_response(error, key="")
+
+    try:
+        keys, quiet = parse_delete_objects(bytes(body))
+    except ValueError as e:
+        logger.warning("Failed to parse DeleteObjects XML: %s", e)
+        return _malformed_xml_response("The XML you provided was not well-formed")
+    if not keys:
+        return _malformed_xml_response("At least one object must be listed")
+    if len(keys) > _DELETE_OBJECTS_MAX_KEYS:
+        return _malformed_xml_response(f"At most {_DELETE_OBJECTS_MAX_KEYS} objects can be deleted at once")
+
+    deleted: list[str] = []
+    errors: list[tuple[str, str, str]] = []
+    for key in keys:
+        try:
+            await storage.delete(key, missing_ok=True)
+        except RootNotAllowed:
+            errors.append((key, "InvalidArgument", "Cannot delete the bucket root"))
+        except InvalidPath:
+            errors.append((key, "AccessDenied", "Access Denied"))
+        except Exception as e:
+            logger.error("S3 DeleteObjects error for %s: %s", key, e, exc_info=True)
+            errors.append((key, "InternalError", "Failed to delete the object"))
+        else:
+            deleted.append(key)
+
+    logger.info("S3 DeleteObjects: %d deleted, %d errors", len(deleted), len(errors))
+    return Response(
+        content=build_delete_result(deleted, errors, quiet),
+        media_type="application/xml",
+        status_code=200,
+    )
 
 
 # ─── Single-Object Operations ──────────────────────────────────────────────
@@ -531,6 +637,10 @@ async def post_object(key: str, request: Request, _auth: str = Depends(verify_s3
     """
     uploads_param = request.query_params.get("uploads")
     upload_id = request.query_params.get("uploadId")
+
+    # POST /storage/?delete is DeleteObjects with a trailing slash
+    if not key and "delete" in request.query_params:
+        return await _delete_objects(request, _storage_service(request))
 
     if uploads_param == "":
         # InitiateMultipartUpload

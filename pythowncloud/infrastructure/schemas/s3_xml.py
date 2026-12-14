@@ -211,3 +211,57 @@ def build_copy_object(etag: str, last_modified: datetime) -> str:
     ET.SubElement(root, "ETag").text = f'"{etag}"'
 
     return ET.tostring(root, encoding="unicode")
+
+
+def _local_name(tag: str) -> str:
+    """A tag without its {namespace}: clients send DeleteObjects bodies with and without one."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_delete_objects(body: bytes) -> tuple[list[str], bool]:
+    """Parse a DeleteObjects body: (keys, quiet).
+
+    Raises ValueError when the body is not a <Delete> document or an <Object>
+    has no <Key>. <VersionId> is ignored: the bucket has no versioning.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as e:
+        raise ValueError(f"Invalid XML: {e}") from None
+    if _local_name(root.tag) != "Delete":
+        raise ValueError("The root element must be <Delete>")
+
+    keys: list[str] = []
+    quiet = False
+    for child in root:
+        name = _local_name(child.tag)
+        if name == "Quiet":
+            quiet = (child.text or "").strip().lower() == "true"
+        elif name == "Object":
+            key = next((e.text for e in child if _local_name(e.tag) == "Key"), None)
+            if not key:
+                raise ValueError("Each <Object> needs a <Key>")
+            keys.append(key)
+    return keys, quiet
+
+
+def build_delete_result(
+    deleted: list[str], errors: list[tuple[str, str, str]], quiet: bool = False
+) -> str:
+    """Build DeleteObjects XML response.
+
+    errors holds (key, code, message). Quiet mode lists only the errors.
+    """
+    root = ET.Element("DeleteResult")
+    root.set("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
+
+    if not quiet:
+        for key in deleted:
+            ET.SubElement(ET.SubElement(root, "Deleted"), "Key").text = key
+    for key, code, message in errors:
+        error = ET.SubElement(root, "Error")
+        ET.SubElement(error, "Key").text = key
+        ET.SubElement(error, "Code").text = code
+        ET.SubElement(error, "Message").text = message
+
+    return ET.tostring(root, encoding="unicode")

@@ -120,6 +120,24 @@ def create_app(container: Container | None = None) -> FastAPI:
             )
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
+    @app.exception_handler(405)
+    async def method_not_allowed_handler(request: Request, exc):
+        """Return S3 XML errors for S3-authenticated requests with an unsupported method."""
+        headers = getattr(exc, "headers", None)
+        if is_s3_request(request):
+            s3_logger.warning("S3 405: %s %s", request.method, request.url.path)
+            return Response(
+                content=build_error(
+                    "MethodNotAllowed",
+                    "The specified method is not allowed against this resource.",
+                    request.url.path,
+                ),
+                media_type="application/xml",
+                status_code=405,
+                headers=headers,
+            )
+        return JSONResponse(status_code=405, content={"detail": "Method Not Allowed"}, headers=headers)
+
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     app.include_router(login.router)
