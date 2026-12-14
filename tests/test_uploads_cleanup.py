@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-import pythowncloud.uploads as uploads
+import pythowncloud.infrastructure.repositories.local_staging as uploads
 from pythowncloud.config import settings
 
 

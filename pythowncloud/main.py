@@ -13,12 +13,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
 import pythowncloud.db as db
-from pythowncloud.cache import clear_listing_cache
 from pythowncloud.config import settings
 from pythowncloud.infrastructure.container import default_container
 from pythowncloud.routers import login, files, dirs, browse, search, webdav, s3
 from pythowncloud.s3_xml import build_error
-from pythowncloud.uploads import periodic_upload_cleanup
+from pythowncloud.infrastructure.repositories.local_staging import periodic_upload_cleanup
 from pythowncloud.scanner import run_scan
 
 logger = logging.getLogger(__name__)
@@ -67,7 +66,7 @@ async def lifespan(app: FastAPI):
     await db.create_pool()
     await db.init_schema()
     # Listings cached against another database (an earlier app in the same process) are stale
-    clear_listing_cache()
+    app.state.container.listing_cache.clear()
 
     if await db.is_empty():
         logger.info("Fresh database detected — triggering initial scan")
@@ -76,7 +75,7 @@ async def lifespan(app: FastAPI):
                 await run_scan()
             finally:
                 # Listings cached while the scan filled the index are incomplete
-                clear_listing_cache()
+                app.state.container.listing_cache.clear()
 
         asyncio.create_task(initial_scan())
 

@@ -1,7 +1,7 @@
 """
-Upload temp files and cleanup for S3 multipart uploads.
+Staging adapter: upload temp files, their move into storage, and cleanup.
 
-Removes abandoned uploads older than configured age:
+LocalStaging is the Staging port. The periodic cleanup removes abandoned uploads older than configured age:
 - .meta file: metadata JSON with upload_id, created_at
 - .part.* files: numbered part data files
 - .part.* files whose .meta is gone, and tmp-* files left by a crash
@@ -10,13 +10,16 @@ Removes abandoned uploads older than configured age:
 
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import os
 import shutil
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import AsyncIterator
 
 from pythowncloud.config import settings
 
@@ -35,6 +38,57 @@ def new_temp_path() -> Path:
     uploads_dir = settings.tus_upload_path
     uploads_dir.mkdir(parents=True, exist_ok=True)
     return uploads_dir / f"tmp-{uuid.uuid4().hex}"
+
+
+class LocalStagedFile:
+    """A temp file in the staging dir, hashed as it is written."""
+
+    def __init__(self, path: Path, *, sha256: bool = True) -> None:
+        self.path = path
+        self.size = 0
+        self._md5 = hashlib.md5()
+        # Optional: SHA256 is costly on the Pi 3 CPU and parts often don't need it
+        self._sha256 = hashlib.sha256() if sha256 else None
+        self._file = open(path, "wb")
+
+    @property
+    def sha256(self) -> str | None:
+        return self._sha256.hexdigest() if self._sha256 is not None else None
+
+    @property
+    def md5(self) -> str:
+        return self._md5.hexdigest()
+
+    def write_sync(self, chunk: bytes) -> None:
+        self._file.write(chunk)
+        self._md5.update(chunk)
+        if self._sha256 is not None:
+            self._sha256.update(chunk)
+        self.size += len(chunk)
+
+    async def write(self, chunk: bytes) -> None:
+        # Disk write and hashing off the event loop (slow USB 2.0 / SD storage, Pi CPU)
+        await asyncio.to_thread(self.write_sync, chunk)
+
+    def close(self) -> None:
+        """Flush to disk; call it before the file is moved."""
+        self._file.close()
+
+
+class LocalStaging:
+    """The Staging port on the upload staging dir."""
+
+    @asynccontextmanager
+    async def open(self, *, sha256: bool = True) -> AsyncIterator[LocalStagedFile]:
+        staged = LocalStagedFile(new_temp_path(), sha256=sha256)
+        try:
+            yield staged
+        finally:
+            # No-op after a successful move; removes the partial file on any failure
+            try:
+                staged.close()
+            finally:
+                staged.path.unlink(missing_ok=True)
 
 
 # Prefix of the staged copy that finalize_upload() writes next to the target

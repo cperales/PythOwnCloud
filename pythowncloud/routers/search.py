@@ -2,10 +2,9 @@
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from pythowncloud.auth import verify_api_key
-from pythowncloud.cache import clear_listing_cache
 import pythowncloud.db as db
 import pythowncloud.scanner as scanner
 
@@ -35,6 +34,7 @@ async def search_files(
 
 @router.post("/api/scan")
 async def trigger_scan(
+    request: Request,
     background_tasks: BackgroundTasks,
     _key: str = Depends(verify_api_key),
 ):
@@ -60,7 +60,7 @@ async def trigger_scan(
                 "result": result,
             }
         finally:
-            clear_listing_cache()
+            request.app.state.container.listing_cache.clear()
             _scan_running = False
 
     background_tasks.add_task(_run_and_clear)

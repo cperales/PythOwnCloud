@@ -1,9 +1,7 @@
 """File API: GET, PUT, DELETE /files/*, POST /files/move, GET /health."""
-import hashlib
 import logging
 import mimetypes
 import os
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pythowncloud.responses import DisconnectAwareFileResponse
@@ -13,19 +11,22 @@ from pythowncloud.config import settings
 from pythowncloud.auth import verify_api_key_or_session
 from pythowncloud.models import DirectoryListing, FileInfo, MoveRequest, UploadResponse
 from pythowncloud.helpers import declared_content_length, get_storage, safe_path
-from pythowncloud.cache import invalidate_listing_cache
-from pythowncloud.application.services import ListingService, StorageService
+from pythowncloud.application.services import ListingService, StorageService, UploadService
 from pythowncloud.domain.exceptions import (
     AlreadyExists,
     InvalidPath,
     IsAFolder,
+    NotAFolder,
     NotFound,
     StorageError,
+    TooLarge,
 )
-from pythowncloud.infrastructure.handlers.dependencies import get_listing, get_storage_service
-from pythowncloud.uploads import finalize_upload_async, new_temp_path
+from pythowncloud.infrastructure.handlers.dependencies import (
+    get_listing,
+    get_storage_service,
+    get_upload_service,
+)
 import pythowncloud.db as db
-import pythowncloud.thumbnails as thumbnails
 
 logger = logging.getLogger(__name__)
 
@@ -87,81 +88,45 @@ async def upload_file(
     file_path: str,
     request: Request,
     _auth: str = Depends(verify_api_key_or_session),
+    uploads: UploadService = Depends(get_upload_service),
 ):
-    target = safe_path(file_path, allow_root=False)
-    if target.is_dir():
+    try:
+        await uploads.check_target(file_path)
+        try:
+            declared = declared_content_length(request.headers)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+        # Stream to a staged file: an interrupted upload must never touch an existing file
+        async with uploads.staged() as staged:
+            try:
+                await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
+            except ClientDisconnect:
+                logger.warning("Client disconnected during upload of %s", file_path)
+                raise HTTPException(status_code=400, detail="Client disconnected during upload")
+
+            # Verify Content-Length matches received size
+            if declared is not None and staged.size != declared:
+                logger.warning(
+                    "REST PUT Content-Length mismatch for %s: declared=%d, received=%d",
+                    file_path, declared, staged.size,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Expected {declared} bytes but received {staged.size} bytes",
+                )
+            stored = await uploads.store(staged, file_path)
+    except InvalidPath as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except IsAFolder:
         raise HTTPException(status_code=400, detail="Cannot overwrite a directory")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    size = 0
-    h = hashlib.sha256()
-    m = hashlib.md5()
-    try:
-        declared = declared_content_length(request.headers)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid Content-Length header")
-    # Stream to a temp file: an interrupted upload must never touch an existing file
-    temp_file = new_temp_path()
-    try:
-        try:
-            with open(temp_file, "wb") as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > settings.max_upload_bytes:
-                        raise HTTPException(status_code=413, detail="File exceeds maximum upload size")
-                    f.write(chunk)
-                    h.update(chunk)
-                    m.update(chunk)
-        except ClientDisconnect:
-            logger.warning("Client disconnected during upload of %s", file_path)
-            raise HTTPException(status_code=400, detail="Client disconnected during upload")
-
-        # Verify Content-Length matches received size
-        if declared is not None and size != declared:
-            logger.warning(
-                "REST PUT Content-Length mismatch for %s: declared=%d, received=%d",
-                file_path, declared, size,
-            )
-            raise HTTPException(
-                status_code=400,
-                detail=f"Expected {declared} bytes but received {size} bytes",
-            )
-
-        await finalize_upload_async(temp_file, target)
-    finally:
-        # No-op after a successful move; removes the partial file on any failure
-        temp_file.unlink(missing_ok=True)
-    if db.get_pool() is not None:
-        try:
-            mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-            ext = target.suffix.lstrip(".").lower() or None
-            await db.upsert_file(
-                path=str(target.relative_to(get_storage())),
-                filename=target.name,
-                extension=ext,
-                size=size,
-                checksum=h.hexdigest(),
-                is_dir=False,
-                modified_at=mtime,
-                md5=m.hexdigest(),
-            )
-        except Exception:
-            logger.warning("DB upsert failed after upload of %s", file_path, exc_info=True)
-    rel = str(target.relative_to(get_storage()))
-    ext_lower = target.suffix.lstrip(".").lower()
-    thumbnails.record_upload()
-    if thumbnails.is_thumbable(ext_lower) and not thumbnails.should_defer_thumbnail():
-        try:
-            thumbnails.invalidate_thumbnail(rel)
-            await thumbnails.ensure_thumbnail(rel, ext_lower)
-        except Exception:
-            logger.warning("Thumbnail generation failed for %s", file_path, exc_info=True)
-    elif thumbnails.is_thumbable(ext_lower):
-        thumbnails.invalidate_thumbnail(rel)
-    invalidate_listing_cache(rel)
+    except NotAFolder:
+        raise HTTPException(status_code=409, detail="A file is in the way of this path")
+    except TooLarge:
+        raise HTTPException(status_code=413, detail="File exceeds maximum upload size")
     return UploadResponse(
-        path=str(target.relative_to(get_storage())),
-        size=size,
-        checksum=h.hexdigest(),
+        path=stored.path,
+        size=stored.size,
+        checksum=stored.checksum,
         message="uploaded",
     )
 

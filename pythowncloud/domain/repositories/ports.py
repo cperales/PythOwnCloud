@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterator, Protocol
+from typing import AsyncContextManager, Iterator, Protocol
 
 from pythowncloud.domain.entities import Entry, FolderListing, StoredFile
 from pythowncloud.domain.events import Event
@@ -74,6 +74,30 @@ class BlobStat:
     modified_at: datetime
 
 
+class StagedFile(Protocol):
+    """An upload being received, not yet visible in storage."""
+
+    size: int
+
+    @property
+    def sha256(self) -> str | None:
+        """None when it was opened without SHA256."""
+        ...
+
+    @property
+    def md5(self) -> str: ...
+
+    async def write(self, chunk: bytes) -> None: ...
+
+
+class Staging(Protocol):
+    """Where uploads are received before they are put in storage."""
+
+    def open(self, *, sha256: bool = True) -> AsyncContextManager[StagedFile]:
+        """A new staged file. Whatever was not stored is removed on exit."""
+        ...
+
+
 class BlobStore(Protocol):
     """Where file contents live (the local disk)."""
 
@@ -122,6 +146,52 @@ class BlobStore(Protocol):
         ...
 
     async def set_modified(self, path: str, modified_at: datetime) -> None: ...
+
+    async def put(self, staged: StagedFile, path: str) -> None:
+        """Make a staged upload the file at path, creating parent folders. An
+        existing file is replaced in one step: it stays if this fails."""
+        ...
+
+    def canonical(self, path: str) -> str:
+        """The path a write to path really goes to (symlinks followed)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class UploadedPart:
+    """A part recorded for a multipart upload."""
+
+    size: int
+    md5: str
+
+
+class MultipartStore(Protocol):
+    """Multipart uploads in progress: their parts, until they are completed or aborted."""
+
+    async def create(self, key: str) -> str:
+        """Start an upload for key and return its id."""
+        ...
+
+    async def parts(self, upload_id: str) -> dict[int, UploadedPart] | None:
+        """The recorded parts by number, or None when there is no such upload."""
+        ...
+
+    async def save_part(self, upload_id: str, number: int, staged: StagedFile) -> None:
+        """Keep a staged file as part number, replacing an earlier one.
+        Raises NoSuchUpload."""
+        ...
+
+    async def part_size(self, upload_id: str, number: int) -> int | None:
+        """The bytes really stored for a part, or None when they are gone."""
+        ...
+
+    def assemble(self, upload_id: str, numbers: list[int]) -> AsyncContextManager[StagedFile]:
+        """A staged file holding these parts, in this order."""
+        ...
+
+    async def discard(self, upload_id: str) -> None:
+        """Forget the upload and its parts. No error when it does not exist."""
+        ...
 
 
 class ListingCache(Protocol):

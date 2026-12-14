@@ -31,4 +31,11 @@ class EntryCopied:
     is_dir: bool
 
 
-Event = FolderCreated | EntryDeleted | EntryMoved | EntryCopied
+@dataclass(frozen=True, slots=True)
+class FileStored:
+    """An upload created or replaced the file at path."""
+
+    path: str
+
+
+Event = FolderCreated | EntryDeleted | EntryMoved | EntryCopied | FileStored

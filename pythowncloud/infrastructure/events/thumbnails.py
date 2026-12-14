@@ -3,11 +3,19 @@ import asyncio
 import posixpath
 
 import pythowncloud.thumbnails as thumbnails
-from pythowncloud.domain.events import EntryDeleted, EntryMoved, Event
+from pythowncloud.domain.events import EntryDeleted, EntryMoved, Event, FileStored
 
 
 async def thumbnail_subscriber(event: Event) -> None:
     match event:
+        case FileStored(path=path):
+            ext = posixpath.splitext(path)[1].lstrip(".").lower()
+            thumbnails.record_upload()
+            if thumbnails.is_thumbable(ext):
+                thumbnails.invalidate_thumbnail(path)
+                # In a bulk upload the thumbnail is left for later (first view or scan)
+                if not thumbnails.should_defer_thumbnail():
+                    await thumbnails.ensure_thumbnail(path, ext)
         case EntryDeleted(path=path, is_dir=True):
             thumbnails.invalidate_cache_for_directory(path)
             await asyncio.to_thread(thumbnails.remove_thumbnail_tree, path)
