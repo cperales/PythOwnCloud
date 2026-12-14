@@ -1,4 +1,5 @@
-"""Use cases that change the folder tree: delete, make a folder, move, copy.
+"""Use cases that change the folder tree: delete, prune empty folders, make a
+folder, move, copy.
 
 Every protocol (REST, WebDAV, S3, the browser) calls these, so the storage
 rules live here once. Each one runs in the same order: validate the paths,
@@ -10,7 +11,7 @@ from __future__ import annotations
 import logging
 import posixpath
 from datetime import datetime
-from typing import Awaitable, Literal
+from typing import Awaitable, Iterable, Literal
 
 from pythowncloud.application.validators import is_inside, normalize_path, parent_of
 from pythowncloud.domain.entities import Entry, Folder, StoredFile
@@ -27,6 +28,15 @@ from pythowncloud.domain.repositories import BlobStat, BlobStore, EventPublisher
 logger = logging.getLogger(__name__)
 
 Kind = Literal["file", "folder"] | None
+
+# Files operating systems leave in folders by themselves. A folder holding only
+# these counts as empty when pruning, and they are deleted with it.
+_DISPOSABLE_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+
+
+def is_disposable(name: str) -> bool:
+    """Whether name is an OS artefact (Finder, Explorer) that doesn't keep a folder."""
+    return name.lower() in _DISPOSABLE_NAMES or name.startswith("._")
 
 
 def _extension(path: str) -> str | None:
@@ -91,6 +101,45 @@ class StorageService:
         await self._index_write(f"delete of {rel}", self.index.delete(rel))
         await self.events.publish(EntryDeleted(rel, is_dir=stat.is_dir))
         return _entry_from_stat(rel, stat)
+
+    async def prune_empty_parents(self, paths: Iterable[str]) -> None:
+        """Remove the folders above paths that are now empty, deepest first.
+
+        For S3, where a folder exists only while some key is under it: called
+        after its deletes, never by REST, WebDAV or the browser, which keep
+        folders. A folder holding only disposable files (is_disposable) counts
+        as empty; any other entry, hidden ones included, keeps it and every
+        folder above it. The root is never removed. Never raises: the deletes
+        it follows have already succeeded.
+        """
+        folders: set[str] = set()
+        for path in paths:
+            try:
+                folder = parent_of(normalize_path(path, allow_root=False))
+            except InvalidPath:  # RootNotAllowed included
+                continue
+            while folder and folder not in folders:
+                folders.add(folder)
+                folder = parent_of(folder)
+
+        kept: set[str] = set()
+        for folder in sorted(folders, key=lambda f: f.count("/"), reverse=True):
+            if folder in kept:
+                continue
+            try:
+                removed = await self.blobs.remove_folder_if_empty(folder, is_disposable)
+            except Exception:
+                logger.warning("Could not prune empty folder %s", folder, exc_info=True)
+                removed = None
+            if removed is None:
+                while folder:
+                    kept.add(folder)
+                    folder = parent_of(folder)
+                continue
+            # Exact rows, not the subtree: an upload may already be refilling the folder
+            rows = [folder, *(f"{folder}/{name}" for name in removed)]
+            await self._index_write(f"removal of {folder}", self.index.remove(rows))
+            await self.events.publish(EntryDeleted(folder, is_dir=True))
 
     # ─── Make a folder ───────────────────────────────────────────────────────
 
