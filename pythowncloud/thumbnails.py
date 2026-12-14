@@ -4,6 +4,7 @@ Supports WebP output with configurable dimensions and quality.
 """
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import time
@@ -83,7 +84,9 @@ async def _ffmpeg(args: list[str]) -> int | None:
                 proc.communicate(), timeout=settings.thumb_ffmpeg_timeout_seconds
             )
         except asyncio.TimeoutError:
-            proc.kill()
+            # ffmpeg may exit right at the deadline: then there is nothing to kill.
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             await proc.wait()
             logger.warning(
                 "ffmpeg timed out after %ss, killed: %s",

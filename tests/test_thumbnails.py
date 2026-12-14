@@ -63,6 +63,37 @@ def test_ffmpeg_that_hangs_is_killed_and_frees_its_slot(monkeypatch):
         assert proc.returncode is not None  # killed and reaped, not a zombie
 
 
+class ExitsAtDeadline:
+    """A process that exits just as the timeout fires: kill() finds nothing to kill."""
+
+    returncode = None
+
+    async def communicate(self):
+        await asyncio.sleep(60)
+
+    def kill(self):
+        raise ProcessLookupError
+
+    async def wait(self):
+        self.returncode = 0
+        return 0
+
+
+def test_ffmpeg_that_exits_at_the_deadline_is_not_an_error(monkeypatch):
+    monkeypatch.setattr(settings, "thumb_ffmpeg_timeout_seconds", 0.1)
+
+    async def fake_exec(*args, **kwargs):
+        return ExitsAtDeadline()
+
+    monkeypatch.setattr(thumbnails.asyncio, "create_subprocess_exec", fake_exec)
+
+    async def go():
+        assert await thumbnails._run_ffmpeg(["-i", "in", "out"]) is False
+        assert not thumbnails._get_semaphore().locked()
+
+    asyncio.run(go())
+
+
 def test_timed_out_video_is_not_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "thumb_ffmpeg_timeout_seconds", 0.3)
     hanging = HangingFfmpeg()
