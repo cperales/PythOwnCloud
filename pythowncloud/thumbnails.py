@@ -69,7 +69,8 @@ async def _ffmpeg(args: list[str]) -> int | None:
     Returns ffmpeg's exit code, or None if it timed out. ffmpeg gets
     settings.thumb_ffmpeg_timeout_seconds to finish: a process that runs
     longer (a broken or unusual file) is killed and reaped, so it can't hold
-    a semaphore slot for good.
+    a semaphore slot for good. The same happens if the caller is cancelled
+    (shutdown, a cancelled scan), so no ffmpeg outlives the call.
     """
     sem = _get_semaphore()
     async with sem:
@@ -84,16 +85,19 @@ async def _ffmpeg(args: list[str]) -> int | None:
                 proc.communicate(), timeout=settings.thumb_ffmpeg_timeout_seconds
             )
         except asyncio.TimeoutError:
-            # ffmpeg may exit right at the deadline: then there is nothing to kill.
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
             logger.warning(
-                "ffmpeg timed out after %ss, killed: %s",
+                "ffmpeg timed out after %ss, killing it: %s",
                 settings.thumb_ffmpeg_timeout_seconds,
                 args[-1],
             )
             return None
+        finally:
+            if proc.returncode is None:
+                # Timed out or cancelled. ffmpeg may exit at that very moment:
+                # then there is nothing to kill.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
         if proc.returncode != 0:
             stderr_text = stderr.decode(errors="replace")
             logger.debug("ffmpeg full stderr for %s:\n%s", args[-1], stderr_text)

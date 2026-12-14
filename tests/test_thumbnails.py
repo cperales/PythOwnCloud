@@ -2,6 +2,8 @@
 ffmpeg thumbnail generation (issue #23):
 - an ffmpeg that runs past thumb_ffmpeg_timeout_seconds is killed and reaped,
   and its semaphore slot is free again; a timed-out video is not retried
+- a cancelled caller kills its ffmpeg too, and one that exits right at the
+  deadline is not an error
 - every strategy decodes with "-threads 1", and video seeks on the input
   ("-ss" before "-i")
 - with real ffmpeg: images, videos and clips shorter than 1 s get a thumbnail;
@@ -61,6 +63,25 @@ def test_ffmpeg_that_hangs_is_killed_and_frees_its_slot(monkeypatch):
     assert len(hanging.procs) == 2
     for proc in hanging.procs:
         assert proc.returncode is not None  # killed and reaped, not a zombie
+
+
+def test_cancelled_caller_kills_ffmpeg(monkeypatch):
+    monkeypatch.setattr(settings, "thumb_max_concurrent", 1)
+    monkeypatch.setattr(settings, "thumb_ffmpeg_timeout_seconds", 60)
+    hanging = HangingFfmpeg()
+    monkeypatch.setattr(thumbnails.asyncio, "create_subprocess_exec", hanging)
+
+    async def go():
+        task = asyncio.create_task(thumbnails._run_ffmpeg(["-i", "in", "out"]))
+        while not hanging.procs:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not thumbnails._get_semaphore().locked()
+
+    asyncio.run(go())
+    assert hanging.procs[0].returncode is not None  # killed and reaped, not left running
 
 
 class ExitsAtDeadline:
