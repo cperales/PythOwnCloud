@@ -53,10 +53,12 @@ async def create_pool() -> None:
     db_path = settings.db_path
     db_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        _conn = await aiosqlite.connect(str(db_path))
+        # Several workers may write at once: wait for the lock instead of failing
+        _conn = await aiosqlite.connect(str(db_path), timeout=30)
     except sqlite3.OperationalError as e:
         logger.error(f"Failed to connect to DB at {db_path}: {e}")
         raise
+    await _conn.execute("PRAGMA busy_timeout=30000")
     # Enable WAL mode for better concurrency
     await _conn.execute("PRAGMA journal_mode=WAL")
     # Set row_factory so rows can be accessed by column name
@@ -87,6 +89,21 @@ def get_pool() -> aiosqlite.Connection | None:
     return _conn
 
 
+async def prepare() -> None:
+    """Set WAL mode and create the schema once, before the workers start.
+
+    Workers that start together on a new database would all switch it to WAL
+    and create the tables at the same moment, and SQLite can answer "database
+    is locked" at once there, without the busy timeout. Once this has run,
+    their setup only reads.
+    """
+    await create_pool()
+    try:
+        await init_schema()
+    finally:
+        await close_pool()
+
+
 async def init_schema() -> None:
     """Create tables and indexes."""
     if _conn is None:
@@ -100,8 +117,10 @@ async def init_schema() -> None:
         await _conn.execute("ALTER TABLE files ADD COLUMN md5 TEXT DEFAULT ''")
         await _conn.commit()
         logger.info("Added md5 column to files table")
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e):
+            raise
+        # Column already exists
 
 
 # ─── File queries ────────────────────────────────────────────────────────────

@@ -39,6 +39,14 @@ The repository runs with `uvicorn entrypoint:app`. An installed package (outside
 uvicorn --factory pythowncloud.infrastructure.fast_api:create_server_app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
+To run several worker processes, start it with `python -m pythowncloud`, which reads `POC_HOST`, `POC_PORT` and `POC_WORKERS` (the Docker image does this):
+
+```bash
+POC_WORKERS=3 python -m pythowncloud
+```
+
+With more than one worker, the workers share the upload and ffmpeg limits, the scan (only one runs at a time, and `GET /api/scan` reports it from any worker), the upload cleanup and the listing cache through lock files in `locks/` inside the upload staging dir (`POC_TUS_UPLOAD_DIR`). That dir must be on a local filesystem (`flock`), not NFS or SMB. Any change made through one worker clears every worker's listing cache. Each worker takes about 60 MB of RAM: 3 workers plus 2 ffmpeg thumbnails fit in the 600 MB container limit. Do not start several workers with `uvicorn --workers` directly: `python -m pythowncloud` also sets up the database before the workers start.
+
 ## Quick Start
 
 ```bash
@@ -267,6 +275,7 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `POC_S3_REGION` | S3 region (arbitrary but must match client) | `us-east-1` |
 | `POC_S3_MAX_CONCURRENT_UPLOADS` | Max parallel S3 upload streams (PutObject + UploadPart); extra ones wait, then get `503 SlowDown` | `2` |
 | `POC_S3_UPLOAD_QUEUE_TIMEOUT_SECONDS` | How long an upload waits for a free slot before `503 SlowDown` | `60` |
+| `POC_WORKERS` | uvicorn worker processes started by `python -m pythowncloud` (the Docker image); `3` suits a Pi 3, leaving a core for other services | `1` |
 | `POC_LOG_LEVEL` | Log level of the application loggers (`DEBUG`, `INFO`, `WARNING`, `ERROR`); `INFO` logs every S3 request | `INFO` |
 
 ### Separate database storage

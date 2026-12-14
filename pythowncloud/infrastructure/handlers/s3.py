@@ -15,7 +15,7 @@ import hashlib
 import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -65,27 +65,30 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Caps parallel upload streams (PutObject + UploadPart) so bulk syncs don't starve
-# reads on a Pi 3, where Ethernet and the USB disk share one USB 2.0 bus.
-_upload_slots = asyncio.Semaphore(settings.s3_max_concurrent_uploads)
 
 class UploadBusy(Exception):
     """No upload slot became free within s3_upload_queue_timeout_seconds."""
 
 
 @asynccontextmanager
-async def _upload_slot():
-    """Hold one upload slot; raise UploadBusy if none frees up in time."""
-    try:
-        await asyncio.wait_for(
-            _upload_slots.acquire(), settings.s3_upload_queue_timeout_seconds
-        )
-    except asyncio.TimeoutError:
-        raise UploadBusy() from None
-    try:
+async def _upload_slot(slots):
+    """Hold one upload slot; raise UploadBusy if none frees up in time.
+
+    The slots (container.coordination.upload_slots, s3_max_concurrent_uploads of
+    them, shared by every worker) cap parallel upload streams (PutObject +
+    UploadPart) so bulk syncs don't starve reads on a Pi 3, where Ethernet and
+    the USB disk share one USB 2.0 bus.
+    """
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(slots.slot(settings.s3_upload_queue_timeout_seconds))
+        except (TimeoutError, asyncio.TimeoutError):
+            raise UploadBusy() from None
         yield
-    finally:
-        _upload_slots.release()
+
+
+def _slots(request: Request):
+    return request.app.state.container.coordination.upload_slots
 
 
 def _slow_down_response(key: str) -> Response:
@@ -405,7 +408,7 @@ async def _put_file(key: str, request: Request, uploads: UploadService) -> Respo
         await uploads.check_target(key)
         # Stream to a staged file: an interrupted upload must never touch an existing object
         async with uploads.staged() as staged:
-            async with _upload_slot():
+            async with _upload_slot(_slots(request)):
                 await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
 
             # Verify the received body against declared metadata
@@ -704,7 +707,7 @@ async def _upload_part(
         try:
             # Only pay for SHA-256 (costly on the Pi 3 CPU) when the client sent a real digest
             async with uploads.staged(sha256=_has_real_sha256(request)) as staged:
-                async with _upload_slot():
+                async with _upload_slot(_slots(request)):
                     await uploads.receive(staged, request.stream(), max_bytes=settings.max_upload_bytes)
 
                 # Verify the received part against declared metadata

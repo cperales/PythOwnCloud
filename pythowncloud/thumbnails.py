@@ -6,6 +6,7 @@ Supports WebP output with configurable dimensions and quality.
 import asyncio
 import contextlib
 import logging
+import math
 import shutil
 import time
 from collections import deque
@@ -29,7 +30,8 @@ THUMBABLE_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 # NOTE: resolved from settings on every use (not frozen at import), so a
 # relocated thumbnails dir (POC_THUMBNAILS_DIR) or a test override takes effect.
 
-_semaphore: asyncio.Semaphore | None = None
+# Caps ffmpeg processes; the server swaps in slots shared by all workers (use_slots)
+_slots = None
 _thumb_exists_cache: TTLCache[str, bool] = TTLCache(
     maxsize=4096, ttl=settings.thumb_cache_ttl
 )
@@ -41,12 +43,20 @@ _burst_active: bool = False
 _last_upload_time: float = 0.0
 
 
-def _get_semaphore() -> asyncio.Semaphore:
-    """Get or create the semaphore (lazy init for event loop)."""
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(settings.thumb_max_concurrent)
-    return _semaphore
+def use_slots(slots) -> None:
+    """Cap ffmpeg with these slots (coordination.LocalSlots or FileSlots)."""
+    global _slots
+    _slots = slots
+
+
+def _get_slots():
+    """The ffmpeg slots: thumb_max_concurrent in this process unless set (lazy init)."""
+    global _slots
+    if _slots is None:
+        from pythowncloud.infrastructure.coordination import LocalSlots
+
+        _slots = LocalSlots(settings.thumb_max_concurrent)
+    return _slots
 
 
 # ─── Path resolution ───────────────────────────────────────────────────────
@@ -72,8 +82,7 @@ async def _ffmpeg(args: list[str]) -> int | None:
     a semaphore slot for good. The same happens if the caller is cancelled
     (shutdown, a cancelled scan), so no ffmpeg outlives the call.
     """
-    sem = _get_semaphore()
-    async with sem:
+    async with _get_slots().slot():
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg",
             *args,
@@ -192,7 +201,9 @@ def record_upload() -> None:
         _upload_timestamps.popleft()
 
     # Check threshold
-    if len(_upload_timestamps) >= settings.thumb_burst_threshold:
+    # Uploads spread over the workers, and each counts only its own share
+    threshold = math.ceil(settings.thumb_burst_threshold / settings.workers)
+    if len(_upload_timestamps) >= threshold:
         if not _burst_active:
             logger.info(
                 "Bulk upload detected (%d uploads in %ds) — deferring thumbnail generation",

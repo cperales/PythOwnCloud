@@ -65,17 +65,17 @@ async def lifespan(app: FastAPI):
     container = app.state.container
     await container.startup()
     # Listeners may reopen the same container: a scan from the previous run is over.
-    container.scan_running = False
-    container.last_scan = None
+    container.coordination.scan.reset()
     # Listings cached against another database (an earlier app in the same process) are stale
     container.listing_cache.clear()
 
     scan_task: asyncio.Task | None = None
     if await container.index.is_empty():
         logger.info("Fresh database detected — triggering initial scan")
-        # Flagged and recorded like a scan asked for over the API
-        container.scan_running = True
-        scan_task = asyncio.create_task(run_and_record(container, run_scan))
+        # Started and recorded like a scan asked for over the API; with several
+        # workers only the one that gets the scan lock runs it
+        if container.coordination.scan.try_start():
+            scan_task = asyncio.create_task(run_and_record(container, run_scan))
 
     try:
         yield
