@@ -54,6 +54,7 @@ from pythowncloud.infrastructure.schemas.s3_xml import (
     build_list_buckets,
     build_list_objects_v2,
     build_list_parts,
+    placeholder_etag,
 )
 
 logger = logging.getLogger(__name__)
@@ -400,7 +401,7 @@ async def _object_etag(request: Request, key: str) -> str:
 
     Clients compare a 32-hex ETag with the MD5 of what they download. When the
     index has no MD5 for the file as it is now (changed on disk since the last
-    scan), send one that can't be taken for an MD5.
+    scan), send the placeholder ListObjects uses for files without one.
     """
     container = request.app.state.container
     path = container.blobs.canonical(key.lstrip("/"))
@@ -412,7 +413,7 @@ async def _object_etag(request: Request, key: str) -> str:
         entry = None
     if isinstance(entry, StoredFile) and entry.md5 and entry.describes(stat.size, stat.modified_at):
         return f'"{entry.md5}"'
-    return f'"{stat.size:x}-{int(stat.modified_at.timestamp() * 1_000_000):x}"'
+    return f'"{placeholder_etag(stat.size, stat.modified_at)}"'
 
 
 @router.get("/storage/{key:path}")

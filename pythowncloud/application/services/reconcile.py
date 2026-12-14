@@ -120,15 +120,27 @@ class ReconcileService:
             if stat.is_dir:
                 if not (isinstance(known, Folder) and known.modified_at == stat.modified_at):
                     entry = Folder(path=path, name=name, modified_at=stat.modified_at)
-            elif not (isinstance(known, StoredFile) and known.describes(stat.size, stat.modified_at)):
-                sha256, md5 = await self.blobs.hash(path)
-                if await self.blobs.stat(path) != stat:
-                    return  # changed while hashing: whoever changed it, or the next scan, indexes it
-                entry = StoredFile(
-                    path=path, name=name, size=stat.size, modified_at=stat.modified_at,
-                    checksum=sha256, md5=md5,
-                    extension=posixpath.splitext(path)[1].lstrip(".").lower() or None,
-                )
+            else:
+                # Same size and time as indexed: the contents are taken to be the same
+                unchanged = isinstance(known, StoredFile) and known.describes(stat.size, stat.modified_at)
+                if not (unchanged and known.md5):  # rows from before the md5 column have none
+                    sha256, md5 = await self.blobs.hash(path)
+                    if await self.blobs.stat(path) != stat:
+                        return  # changed while hashing: whoever changed it, or the next scan, indexes it
+                    if unchanged and known.checksum and known.checksum != sha256:
+                        # Damage, not an edit: an MD5 of these bytes would vouch for them
+                        logger.warning(
+                            "Contents of %s changed but its size and time did not (damaged?). "
+                            "Its index entry is kept: restore the file, or touch it to accept it",
+                            path,
+                        )
+                        counts["errors"] += 1
+                    else:
+                        entry = StoredFile(
+                            path=path, name=name, size=stat.size, modified_at=stat.modified_at,
+                            checksum=sha256, md5=md5,
+                            extension=posixpath.splitext(path)[1].lstrip(".").lower() or None,
+                        )
             if entry is not None:
                 # Look again, with no await before the write: a folder or file
                 # deleted while we were busy must not come back
