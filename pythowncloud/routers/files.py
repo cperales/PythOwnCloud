@@ -202,6 +202,8 @@ async def move_file(req: MoveRequest, _auth: str = Depends(verify_api_key_or_ses
     if dest.exists():
         raise HTTPException(status_code=409, detail="Destination already exists")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # Before the move: afterwards the source path is gone and is_dir() is False
+    source_is_dir = source.is_dir()
     shutil.move(str(source), str(dest))
     storage = get_storage()
     rel_source = str(source.relative_to(storage))
@@ -210,7 +212,7 @@ async def move_file(req: MoveRequest, _auth: str = Depends(verify_api_key_or_ses
     invalidate_listing_cache(rel_dest)
     if db.get_pool() is not None:
         try:
-            if source.is_dir():
+            if source_is_dir:
                 await db.move_directory_rows(rel_source, rel_dest)
             else:
                 await db.move_file_row(rel_source, rel_dest)

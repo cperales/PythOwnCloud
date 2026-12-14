@@ -382,10 +382,12 @@ async def move_directory_rows(source_prefix: str, dest_prefix: str) -> int:
     if _conn is None:
         return 0
 
-    # Find all rows that start with source_prefix
+    # Find the row itself and every row under it. Compares with substr, not LIKE,
+    # so _ and % in folder names are not wildcards (moving "a_b" must not touch "axb/").
+    base = source_prefix + "/"
     cursor = await _conn.execute(
-        "SELECT path FROM files WHERE path LIKE ? || '/%' OR path = ?",
-        (source_prefix, source_prefix),
+        "SELECT path FROM files WHERE path = ? OR substr(path, 1, length(?)) = ?",
+        (source_prefix, base, base),
     )
     rows = await cursor.fetchall()
 

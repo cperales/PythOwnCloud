@@ -409,6 +409,8 @@ async def move_item(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     # Move on filesystem
+    # Before the move: afterwards the source path is gone and is_dir() is False
+    source_is_dir = source.is_dir()
     shutil.move(str(source), str(dest))
 
     # Update database
@@ -418,7 +420,7 @@ async def move_item(
 
     if db.get_pool() is not None:
         try:
-            if source.is_dir():
+            if source_is_dir:
                 await db.move_directory_rows(rel_source, rel_dest)
             else:
                 await db.move_file_row(rel_source, rel_dest)
