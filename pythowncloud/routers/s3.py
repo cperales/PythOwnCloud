@@ -3,7 +3,7 @@ S3-compatible API router — endpoints under /storage/ (single hardcoded bucket)
 
 Implements AWS Signature V4 auth and a subset of S3 operations:
 - Single-object: GET, PUT, HEAD, DELETE
-- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjectsV2
+- Bucket operations: ListBuckets, CreateBucket, HeadBucket, ListObjects (V1 and V2)
 - Multipart upload: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload
 """
 
@@ -234,7 +234,7 @@ async def head_bucket(_auth: str = Depends(verify_s3_auth)):
 
 @router.get("/storage")
 async def get_bucket(request: Request, _auth: str = Depends(verify_s3_auth)):
-    """GET /storage — ListObjectsV2 or GetBucketVersioning."""
+    """GET /storage — ListObjects V1/V2 or GetBucketVersioning."""
     # Handle ?versioning query (return empty/disabled versioning config)
     if "versioning" in request.query_params:
         return Response(
@@ -1079,9 +1079,13 @@ async def _list_objects_v2(request: Request) -> Response:
         is_v1 = request.query_params.get("list-type") != "2"
         marker = request.query_params.get("marker", "") if is_v1 else ""
 
+        # V2 starts after ?start-after= on the first page; the continuation token of a
+        # later page takes precedence (the client sends both).
+        start_after = "" if is_v1 else request.query_params.get("start-after", "")
+
         # Decode keyset cursor from continuation-token query param
         continuation_tok = request.query_params.get("continuation-token", "")
-        after_key = marker
+        after_key = marker or start_after
         if continuation_tok:
             try:
                 after_key = base64.urlsafe_b64decode(

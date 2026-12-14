@@ -176,6 +176,27 @@ class TestListObjectsV1Marker:
         assert "<Marker>" not in xml
 
 
+class TestListObjectsV2StartAfter:
+    """V2 clients can start a listing after a key; it used to come back from the top."""
+
+    def test_start_after_skips_earlier_keys(self, client):
+        xml = _list(client, list_type="2", prefix="photos/", delimiter="/", start_after="photos/a.jpg")
+
+        assert _keys(xml) == ["photos/b.jpg", "photos/c.jpg"]
+        assert _prefixes(xml) == []
+
+    def test_continuation_token_takes_precedence_over_start_after(self, client):
+        pages = _walk(client, list_type="2", prefix="photos/", start_after="photos/a.jpg", max_keys="1")
+
+        assert pages == [["photos/b.jpg"], ["photos/c.jpg"]]
+
+    def test_v1_ignores_start_after(self, client):
+        xml = _list(client, prefix="photos/", delimiter="/", start_after="photos/a.jpg")
+
+        assert _prefixes(xml) == ["photos/2024/", "photos/2025/"]
+        assert "photos/a.jpg" in _keys(xml)
+
+
 class TestDeleteClearsStaleRow:
     def test_listed_file_missing_from_disk_can_be_deleted(self, client, storage):
         key = "ghost/gone.jpg"
