@@ -262,7 +262,8 @@ def test_move_onto_a_symlink_to_itself_keeps_the_file(client, storage):
     _put(client, "link/real.txt", b"precious")
     (storage / "link/alias.txt").symlink_to(storage / "link/real.txt")
 
-    _dav(client, "MOVE", "link/real.txt", "link/alias.txt")
-    _dav(client, "COPY", "link/alias.txt", "link/real.txt")
+    moved = _dav(client, "MOVE", "link/real.txt", "link/alias.txt")
+    copied = _dav(client, "COPY", "link/alias.txt", "link/real.txt")
 
+    assert (moved.status_code, copied.status_code) == (201, 201)
     assert (storage / "link/real.txt").read_bytes() == b"precious"

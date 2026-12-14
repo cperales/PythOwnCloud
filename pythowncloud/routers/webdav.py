@@ -1,6 +1,6 @@
 """
 WebDAV Server — endpoints under /dav/ for native file manager clients.
-Reuses existing file operation logic (safe_path, upsert_file, delete_file_row, etc.)
+Uploads still use safe_path and upsert_file; delete, MKCOL, MOVE and COPY call StorageService.
 Authentication uses HTTP Basic Auth (via verify_basic_auth).
 """
 
