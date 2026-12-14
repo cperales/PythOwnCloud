@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     # Max upload size in bytes (default 2 GB)
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024
 
+    # Upload bytes gathered before one disk write + hash in a worker thread.
+    # Small chunks each paying a thread hand-off cap upload speed (issue #15);
+    # memory cost is this times the uploads in progress.
+    upload_buffer_bytes: int = Field(default=1024 * 1024, ge=1)
+
     # Phase 2: scrypt hash of the web UI login password
     # Generate: python3 -c "from pythowncloud.passwords import hash_password; print(hash_password('pw'))"
     login_password_hash: str = ""

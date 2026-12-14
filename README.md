@@ -270,6 +270,7 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `POC_THUMB_MAX_CONCURRENT` | Max ffmpeg thumbnail jobs at once (also the scan's thumbnail workers) | `2` |
 | `POC_THUMB_FFMPEG_TIMEOUT_SECONDS` | Kill a thumbnail ffmpeg that runs longer than this, so a broken file can't block thumbnail generation | `60` |
 | `POC_SCAN_HASH_WORKERS` | Files the scan stats and hashes at once; keep `1` on spinning or USB 2.0 disks | `1` |
+| `POC_UPLOAD_BUFFER_BYTES` | Upload bytes gathered before each disk write and hash in a worker thread; small values make every upload pay a thread hand-off per network chunk | `1048576` (1 MiB) |
 | `POC_S3_ACCESS_KEY` | S3 API access key ID | `pythowncloud` |
 | `POC_S3_SECRET_KEY` | S3 API secret access key | required |
 | `POC_S3_REGION` | S3 region (arbitrary but must match client) | `us-east-1` |

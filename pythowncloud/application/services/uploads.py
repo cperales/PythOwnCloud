@@ -27,6 +27,10 @@ from pythowncloud.domain.repositories import (
 logger = logging.getLogger(__name__)
 
 
+# Bytes gathered before one write (and hash) in a worker thread
+DEFAULT_BUFFER_BYTES = 1024 * 1024
+
+
 @dataclass(frozen=True, slots=True)
 class Target:
     """Where an upload goes: the path, and the size of the file it would replace."""
@@ -37,12 +41,19 @@ class Target:
 
 class UploadService:
     def __init__(
-        self, index: FileIndex, blobs: BlobStore, staging: Staging, events: EventPublisher
+        self,
+        index: FileIndex,
+        blobs: BlobStore,
+        staging: Staging,
+        events: EventPublisher,
+        *,
+        buffer_bytes: int = DEFAULT_BUFFER_BYTES,
     ) -> None:
         self.index = index
         self.blobs = blobs
         self.staging = staging
         self.events = events
+        self.buffer_bytes = buffer_bytes
 
     async def check_target(self, path: str) -> Target:
         """Where a file uploaded to path goes.
@@ -77,13 +88,31 @@ class UploadService:
         self, staged: StagedFile, chunks: AsyncIterable[bytes], *, max_bytes: int | None = None
     ) -> None:
         """Write the body into staged. Raises TooLarge once it passes max_bytes;
-        whatever chunks raises (a client gone away) comes through."""
+        whatever chunks raises (a client gone away) comes through.
+
+        Chunks are gathered into writes of at least buffer_bytes: each write
+        is one hand-off to a worker thread (disk write and hashing), which
+        costs more than hashing a small chunk (issue #15).
+        """
+        buf = bytearray()
+        received = writes = 0
         async for chunk in chunks:
             if not chunk:
                 continue  # the empty last chunk of a request body
-            if max_bytes is not None and staged.size + len(chunk) > max_bytes:
+            received += 1
+            if max_bytes is not None and staged.size + len(buf) + len(chunk) > max_bytes:
                 raise TooLarge("", "Upload exceeds the maximum size")
-            await staged.write(chunk)
+            buf += chunk
+            if len(buf) >= self.buffer_bytes:
+                await staged.write(bytes(buf))
+                buf.clear()
+                writes += 1
+        if buf:
+            await staged.write(bytes(buf))
+            writes += 1
+        logger.debug(
+            "Received %d bytes in %d chunks, %d writes", staged.size, received, writes
+        )
 
     async def store(self, staged: StagedFile, path: str, *, md5: str | None = None) -> StoredFile:
         """Put a received file at path, index it and publish FileStored.

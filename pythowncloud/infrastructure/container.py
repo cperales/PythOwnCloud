@@ -14,6 +14,7 @@ from pythowncloud.application.services import (
     StorageService,
     UploadService,
 )
+from pythowncloud.application.services.uploads import DEFAULT_BUFFER_BYTES
 from pythowncloud.domain.repositories import (
     BlobStore,
     FileIndex,
@@ -74,6 +75,7 @@ class Container:
         subscribers: tuple[Subscriber, ...] = (),
         startup_hook: Callable[["Container"], Awaitable[None]] | None = None,
         shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None,
+        upload_buffer_bytes: int = DEFAULT_BUFFER_BYTES,
     ) -> "Container":
         """Wire the services. The listing cache always follows the events;
         subscribers adds more (the server adds thumbnails)."""
@@ -81,7 +83,7 @@ class Container:
         events.subscribe(listing_cache_subscriber(listing_cache))
         for subscriber in subscribers:
             events.subscribe(subscriber)
-        uploads = UploadService(index, blobs, staging, events)
+        uploads = UploadService(index, blobs, staging, events, buffer_bytes=upload_buffer_bytes)
         return cls(
             index=index,
             blobs=blobs,
@@ -162,6 +164,7 @@ def build_default_container() -> Container:
         subscribers=(thumbnail_subscriber,),
         startup_hook=_start_server,
         shutdown_hook=_stop_server,
+        upload_buffer_bytes=settings.upload_buffer_bytes,
     )
 
 
