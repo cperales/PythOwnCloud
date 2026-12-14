@@ -136,6 +136,91 @@ class TestStore:
         assert "next scan repairs it" in caplog.text
 
 
+class RecordingStaging(InMemoryStaging):
+    """Records the size of every write the service makes."""
+
+    def __init__(self):
+        super().__init__()
+        self.writes = []
+
+    def open(self, *, sha256=True):
+        staging = self
+        inner = super().open(sha256=sha256)
+
+        class Recorded:
+            async def __aenter__(self):
+                staged = await inner.__aenter__()
+                write = staged.write
+
+                async def recorded(chunk):
+                    staging.writes.append(len(chunk))
+                    await write(chunk)
+
+                staged.write = recorded
+                return staged
+
+            async def __aexit__(self, *exc):
+                return await inner.__aexit__(*exc)
+
+        return Recorded()
+
+
+def _buffered(buffer_bytes):
+    staging = RecordingStaging()
+    service = UploadService(
+        InMemoryFileIndex(), InMemoryBlobStore(), staging, RecordingBus(), buffer_bytes=buffer_bytes
+    )
+    return service, staging
+
+
+class TestBuffering:
+    """Chunks reach the staged file in writes of at least buffer_bytes (issue #15)."""
+
+    def test_small_chunks_are_batched(self):
+        uploads, staging = _buffered(10)
+        body = [bytes([i]) * 3 for i in range(9)]  # 27 bytes in 3-byte chunks
+
+        entry = run(_upload(uploads, "a.bin", *body))
+
+        whole = b"".join(body)
+        assert staging.writes == [12, 12, 3]
+        assert uploads.blobs.contents["a.bin"] == whole and entry.size == len(whole)
+        assert entry.checksum == hashlib.sha256(whole).hexdigest() and entry.md5 == md5(whole)
+
+    def test_a_large_chunk_is_one_write(self):
+        uploads, staging = _buffered(10)
+        run(_upload(uploads, "a.bin", b"x" * 25, b"y"))
+        assert staging.writes == [25, 1]
+
+    def test_empty_body_makes_no_write(self):
+        uploads, staging = _buffered(10)
+        entry = run(_upload(uploads, "empty.bin", b"", b""))
+        assert staging.writes == [] and entry.size == 0
+        assert uploads.blobs.contents["empty.bin"] == b""
+
+    def test_limit_counts_buffered_bytes(self):
+        uploads, staging = _buffered(100)
+        with pytest.raises(TooLarge):
+            run(_upload(uploads, "big.bin", b"ab", b"cd", max_bytes=3))
+        assert staging.writes == [] and "big.bin" not in uploads.blobs.files
+
+    def test_exactly_the_limit_with_buffering(self):
+        uploads, staging = _buffered(100)
+        assert run(_upload(uploads, "fits.bin", b"ab", b"c", max_bytes=3)).size == 3
+        assert staging.writes == [3]
+
+    def test_server_container_uses_the_setting(self, monkeypatch):
+        from pythowncloud.config import settings
+        from pythowncloud.infrastructure.container import (
+            build_default_container,
+            build_memory_container,
+        )
+
+        monkeypatch.setattr(settings, "upload_buffer_bytes", 4096)
+        assert build_default_container().uploads.buffer_bytes == 4096
+        assert build_memory_container().uploads.buffer_bytes == 1024 * 1024
+
+
 @pytest.fixture
 def multipart(uploads):
     return MultipartService(InMemoryMultipartStore(), uploads)
