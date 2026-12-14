@@ -49,9 +49,9 @@
       <td class="name-cell">
         {% if item.is_dir %}
           <span class="icon">&#x1F4C1;</span>
-          <a href="/browse/{{ item.path }}/">{{ item.filename }}</a>
+          <a href="/browse/{{ item.path }}/">{{ item.name }}</a>
         {% else %}
-          {% if item.has_thumb %}
+          {% if item.path in thumbs %}
             <img class="thumb" src="/thumb/{{ item.path }}" alt="" loading="lazy">
           {% else %}
             <span class="icon">
@@ -64,15 +64,15 @@
             </span>
           {% endif %}
           {% if item.extension in ('jpg','jpeg','png','gif','webp','heic','bmp','tiff') %}
-            <a href="#" class="media-link" data-kind="image" data-path="{{ item.path }}" data-name="{{ item.filename }}">{{ item.filename }}</a>
+            <a href="#" class="media-link" data-kind="image" data-path="{{ item.path }}" data-name="{{ item.name }}">{{ item.name }}</a>
           {% elif item.extension in ('mp3','flac','aac','ogg') %}
-            <a href="#" class="media-link" data-kind="audio" data-path="{{ item.path }}" data-name="{{ item.filename }}">{{ item.filename }}</a>
+            <a href="#" class="media-link" data-kind="audio" data-path="{{ item.path }}" data-name="{{ item.name }}">{{ item.name }}</a>
           {% elif item.extension in ('mp4','mov','webm') %}
-            <a href="#" class="media-link" data-kind="video" data-path="{{ item.path }}" data-name="{{ item.filename }}">{{ item.filename }}</a>
+            <a href="#" class="media-link" data-kind="video" data-path="{{ item.path }}" data-name="{{ item.name }}">{{ item.name }}</a>
           {% elif item.extension == 'mkv' %}
-            <a href="/files/{{ item.path }}" download>{{ item.filename }}</a>
+            <a href="/files/{{ item.path }}" download>{{ item.name }}</a>
           {% else %}
-            <a href="/files/{{ item.path }}" download>{{ item.filename }}</a>
+            <a href="/files/{{ item.path }}" download>{{ item.name }}</a>
           {% endif %}
         {% endif %}
       </td>
@@ -84,25 +84,25 @@
         {% else %}{{ "%.1f"|format(item.size / 1073741824) }} GB
         {% endif %}
       </td>
-      <td class="date-cell">{{ item.modified_at[:10] }}</td>
+      <td class="date-cell">{{ item.modified_at.date().isoformat() }}</td>
       <td class="action-cell">
         {% if not item.is_dir %}
         <button type="button"
                 class="btn-move"
                 data-path="{{ item.path }}"
-                data-name="{{ item.filename }}"
+                data-name="{{ item.name }}"
                 title="Move file"
                 onclick="openMoveDialog(this)">⇄</button>
         <button type="button"
                 class="btn-delete"
                 data-path="{{ item.path }}"
-                data-name="{{ item.filename }}"
+                data-name="{{ item.name }}"
                 onclick="confirmDelete(this)">&#x1F5D1;</button>
         {% else %}
         <button type="button"
                 class="btn-delete"
                 data-path="{{ item.path }}"
-                data-name="{{ item.filename }}"
+                data-name="{{ item.name }}"
                 onclick="confirmDeleteDir(this)">&#x1F5D1;</button>
         {% endif %}
       </td>

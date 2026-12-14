@@ -26,13 +26,14 @@ async def delete_directory(dir_path: str, _auth: str = Depends(verify_api_key_or
     rel = str(target.relative_to(get_storage()))
     await remove_directory(target, rel)
 
-    invalidate_listing_cache(rel)
-
     if db.get_pool() is not None:
         try:
             await db.delete_directory_rows(rel)
         except Exception:
             logger.warning("DB delete failed after removal of dir %s", dir_path, exc_info=True)
+
+    # After the DB write: a listing in between would cache the old rows again
+    invalidate_listing_cache(rel)
 
     return {"path": dir_path, "message": "deleted"}
 

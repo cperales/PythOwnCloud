@@ -15,7 +15,10 @@ from pythowncloud.config import settings
 from pythowncloud.auth import verify_api_key_or_session
 from pythowncloud.models import DirectoryListing, FileInfo, MoveRequest, UploadResponse
 from pythowncloud.helpers import declared_content_length, get_storage, safe_path, file_info
-from pythowncloud.cache import _listing_cache, invalidate_listing_cache
+from pythowncloud.cache import invalidate_listing_cache
+from pythowncloud.application.services import ListingService
+from pythowncloud.domain.exceptions import StorageError
+from pythowncloud.infrastructure.handlers.dependencies import get_listing
 from pythowncloud.uploads import finalize_upload_async, new_temp_path
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
@@ -37,31 +40,42 @@ async def health():
 
 
 @router.get("/files/", response_model=DirectoryListing)
-async def list_root(_key: str = Depends(verify_api_key_or_session)):
-    return await get_file("", _key=_key)
+async def list_root(
+    _key: str = Depends(verify_api_key_or_session),
+    listing: ListingService = Depends(get_listing),
+):
+    return await get_file("", _key=_key, listing=listing)
 
 
 @router.get("/files/{file_path:path}", response_model=None)
-async def get_file(file_path: str, _key: str = Depends(verify_api_key_or_session)):
+async def get_file(
+    file_path: str,
+    _key: str = Depends(verify_api_key_or_session),
+    listing: ListingService = Depends(get_listing),
+):
     target = safe_path(file_path)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Not found")
     if target.is_dir():
         rel = str(target.relative_to(get_storage()))
-        db_rows = await db.list_directory(rel)
-        if db_rows:
+        try:
+            entries = await listing.list_folder(rel)
+        except StorageError:
+            raise HTTPException(status_code=404, detail="Not found")
+        if entries:
             items = [
                 FileInfo(
-                    name=r["filename"],
-                    path=r["path"],
-                    size=r["size"],
-                    is_dir=r["is_dir"],
-                    modified=r["modified_at"],
-                    checksum=r["checksum"] or None,
+                    name=e.name,
+                    path=e.path,
+                    size=0 if e.is_dir else e.size,
+                    is_dir=e.is_dir,
+                    modified=e.modified_at.isoformat(),
+                    checksum=None if e.is_dir else (e.checksum or None),
                 )
-                for r in db_rows
+                for e in entries
             ]
             return DirectoryListing(path=rel, items=items, total=len(items))
+        # Nothing indexed here (no database, or a folder not scanned yet): list the disk
         items = []
         for child in sorted(target.iterdir()):
             if child.name.startswith("."):
@@ -180,12 +194,13 @@ async def delete_file(file_path: str, _auth: str = Depends(verify_api_key_or_ses
         thumbnails.invalidate_thumbnail(rel)
     except Exception:
         logger.warning("Thumbnail cleanup failed for %s", file_path, exc_info=True)
-    invalidate_listing_cache(rel)
     if db.get_pool() is not None:
         try:
             await db.delete_file_row(str(target.relative_to(get_storage())))
         except Exception:
             logger.warning("DB delete failed after removal of %s", file_path, exc_info=True)
+    # After the DB write: a listing in between would cache the old rows again
+    invalidate_listing_cache(rel)
     return {"path": file_path, "size": size, "message": "deleted"}
 
 
@@ -208,8 +223,6 @@ async def move_file(req: MoveRequest, _auth: str = Depends(verify_api_key_or_ses
     storage = get_storage()
     rel_source = str(source.relative_to(storage))
     rel_dest = str(dest.relative_to(storage))
-    invalidate_listing_cache(rel_source)
-    invalidate_listing_cache(rel_dest)
     if db.get_pool() is not None:
         try:
             if source_is_dir:
@@ -218,6 +231,9 @@ async def move_file(req: MoveRequest, _auth: str = Depends(verify_api_key_or_ses
                 await db.move_file_row(rel_source, rel_dest)
         except Exception:
             logger.warning("DB move failed for %s -> %s", rel_source, rel_dest, exc_info=True)
+    # After the DB write: a listing in between would cache the old rows again
+    invalidate_listing_cache(rel_source)
+    invalidate_listing_cache(rel_dest)
     try:
         ext = Path(rel_dest).suffix.lstrip(".").lower()
         if thumbnails.is_thumbable(ext):

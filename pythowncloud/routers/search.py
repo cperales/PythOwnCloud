@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from pythowncloud.auth import verify_api_key
-from pythowncloud.cache import _listing_cache
+from pythowncloud.cache import clear_listing_cache
 import pythowncloud.db as db
 import pythowncloud.scanner as scanner
 
@@ -60,7 +60,7 @@ async def trigger_scan(
                 "result": result,
             }
         finally:
-            _listing_cache.clear()
+            clear_listing_cache()
             _scan_running = False
 
     background_tasks.add_task(_run_and_clear)

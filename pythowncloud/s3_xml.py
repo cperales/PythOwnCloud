@@ -57,7 +57,7 @@ def build_list_objects_v2(
         bucket: Bucket name
         prefix: Current prefix
         delimiter: Current delimiter (or None for flat listing)
-        objects: List of file objects (dicts with: path, modified_at, size, checksum)
+        objects: Files to list (StoredFile)
         common_prefixes: List of directory prefixes (strings)
         key_count: Number of items in Contents + CommonPrefixes
         max_keys: Max keys parameter (default 1000)
@@ -88,12 +88,12 @@ def build_list_objects_v2(
     # Contents: individual files
     for obj in objects:
         contents = ET.SubElement(root, "Contents")
-        ET.SubElement(contents, "Key").text = obj["path"]
-        ET.SubElement(contents, "LastModified").text = _format_iso8601(obj["modified_at"])
+        ET.SubElement(contents, "Key").text = obj.path
+        ET.SubElement(contents, "LastModified").text = _format_iso8601(obj.modified_at)
         # Use md5 field for ETag if available, fallback to truncated checksum
-        etag = obj.get("md5", "") or obj["checksum"][:16]
+        etag = obj.md5 or obj.checksum[:16]
         ET.SubElement(contents, "ETag").text = f'"{etag}"'
-        ET.SubElement(contents, "Size").text = str(obj["size"])
+        ET.SubElement(contents, "Size").text = str(obj.size)
         ET.SubElement(contents, "StorageClass").text = "STANDARD"
 
     # CommonPrefixes: subdirectories
