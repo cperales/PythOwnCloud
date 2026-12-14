@@ -5,8 +5,9 @@ Uses stdlib xml.etree.ElementTree (no external dependencies).
 
 import mimetypes
 from datetime import datetime
-from typing import Any
 from xml.etree import ElementTree as ET
+
+from pythowncloud.domain.entities import Entry
 
 
 # RFC 1123 date formatting for WebDAV
@@ -22,20 +23,19 @@ def _mime_type(filename: str) -> str:
 
 
 def build_propfind_response(
-    items: list[dict[str, Any]],
+    items: list[Entry],
     base_href: str,
     include_self: bool = True,
-    self_item: dict[str, Any] | None = None,
+    self_item: Entry | None = None,
 ) -> str:
     """
     Build a WebDAV PROPFIND 207 Multi-Status response.
 
     Args:
-        items: List of file/directory rows from db.list_directory() or db.get_file_row().
-               Each row has: path, filename, size, is_dir, modified_at, checksum.
+        items: Files and folders (StoredFile / Folder) to list as children.
         base_href: The full `/dav/...` URL of the directory being listed.
         include_self: If True, prepend a <response> for the directory itself.
-        self_item: Row for the directory itself (required if include_self=True).
+        self_item: The file or folder itself (required if include_self=True).
 
     Returns:
         UTF-8 XML string ready for HTTP response body.
@@ -58,8 +58,8 @@ def build_propfind_response(
         item_href = base_href
         if not item_href.endswith("/"):
             item_href += "/"
-        item_href += item["filename"]
-        if item["is_dir"]:
+        item_href += item.name
+        if item.is_dir:
             item_href += "/"
 
         response = _build_response_element(item, item_href, DAV_NS)
@@ -71,13 +71,13 @@ def build_propfind_response(
 
 
 def _build_response_element(
-    item: dict[str, Any], href: str, dav_ns: str
+    item: Entry, href: str, dav_ns: str
 ) -> ET.Element:
     """
     Build a single <D:response> element for one file/directory.
 
     Args:
-        item: Row with keys: path, filename, size, is_dir, modified_at, checksum.
+        item: The file or folder.
         href: Full URL path for this item (with trailing / for directories).
         dav_ns: The DAV namespace URI.
 
@@ -98,44 +98,37 @@ def _build_response_element(
 
     # displayname (filename)
     displayname = ET.SubElement(prop, f"{{{dav_ns}}}displayname")
-    displayname.text = item["filename"]
+    displayname.text = item.name
 
     # resourcetype (collection for dirs, empty for files)
     resourcetype = ET.SubElement(prop, f"{{{dav_ns}}}resourcetype")
-    if item["is_dir"]:
+    if item.is_dir:
         ET.SubElement(resourcetype, f"{{{dav_ns}}}collection")
 
     # getcontentlength (size, files only)
-    if not item["is_dir"]:
+    if not item.is_dir:
         getcontentlength = ET.SubElement(prop, f"{{{dav_ns}}}getcontentlength")
-        getcontentlength.text = str(item["size"])
+        getcontentlength.text = str(item.size)
 
         # getcontenttype (mime type, files only)
         getcontenttype = ET.SubElement(prop, f"{{{dav_ns}}}getcontenttype")
-        getcontenttype.text = _mime_type(item["filename"])
+        getcontenttype.text = _mime_type(item.name)
 
     # getlastmodified (RFC 1123 format)
-    modified_str = item["modified_at"]
-    if isinstance(modified_str, str):
-        # Parse ISO format datetime string
-        modified_dt = datetime.fromisoformat(modified_str.replace("Z", "+00:00"))
-    else:
-        modified_dt = modified_str
-
     getlastmodified = ET.SubElement(prop, f"{{{dav_ns}}}getlastmodified")
-    getlastmodified.text = _rfc1123(modified_dt)
+    getlastmodified.text = _rfc1123(item.modified_at)
 
     # getetag (short checksum hash for files, path-based for dirs)
     getetag = ET.SubElement(prop, f"{{{dav_ns}}}getetag")
-    if item["is_dir"]:
-        getetag.text = f'"dir:{item["path"]}"'
+    if item.is_dir:
+        getetag.text = f'"dir:{item.path}"'
     else:
         # Use first 16 chars of checksum for brevity
-        checksum = item.get("checksum", "")
+        checksum = item.checksum
         if checksum:
             getetag.text = f'"sha256:{checksum[:16]}"'
         else:
-            getetag.text = f'"file:{item["path"]}"'
+            getetag.text = f'"file:{item.path}"'
 
     # <D:status>
     status = ET.SubElement(propstat, f"{{{dav_ns}}}status")

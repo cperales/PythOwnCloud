@@ -23,6 +23,9 @@ from pythowncloud.helpers import declared_content_length, get_storage, remove_di
 from pythowncloud.cache import invalidate_listing_cache
 from pythowncloud.uploads import finalize_upload_async, new_temp_path
 from pythowncloud.webdav_xml import build_propfind_response
+from pythowncloud.application.services import ListingService
+from pythowncloud.domain.exceptions import InvalidPath, NotFound
+from pythowncloud.infrastructure.handlers.dependencies import get_listing
 import pythowncloud.db as db
 import pythowncloud.thumbnails as thumbnails
 
@@ -48,81 +51,39 @@ async def options_handler(path: str = "", _auth: str = Depends(verify_basic_auth
 async def _build_propfind_response(
     rel_path: str,
     depth_header: str,
+    listing: ListingService,
 ) -> Response:
     """
     Helper to build PROPFIND response for a path.
     rel_path: storage-relative path (or empty for root)
     depth_header: "0" or "1"
     """
-    # Validate path
-    target = safe_path(rel_path) if rel_path else get_storage()
-    if not target.exists():
+    try:
+        target = await listing.get_entry(rel_path)
+    except InvalidPath:
+        raise HTTPException(status_code=403, detail="Path traversal denied")
+    except NotFound:
         raise HTTPException(status_code=404, detail="Not found")
-
-    # Get metadata for the target itself
-    if target.is_dir():
-        # Directory: fetch from DB
-        rel = str(target.relative_to(get_storage())) if target != get_storage() else ""
-        target_row = await db.get_file_row(rel) if rel else None
-        if not target_row:
-            # Fallback: build a minimal row for the root or missing dir
-            target_row = {
-                "path": rel,
-                "filename": target.name or "root",
-                "size": 0,
-                "is_dir": 1,
-                "modified_at": datetime.fromtimestamp(
-                    target.stat().st_mtime, tz=timezone.utc
-                ),
-                "checksum": "",
-            }
-    else:
-        # File: fetch from DB
-        rel = str(target.relative_to(get_storage()))
-        target_row = await db.get_file_row(rel)
-        if not target_row:
-            # Fallback: build from filesystem
-            mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
-            target_row = {
-                "path": rel,
-                "filename": target.name,
-                "size": target.stat().st_size,
-                "is_dir": 0,
-                "modified_at": mtime,
-                "checksum": "",
-            }
 
     # Determine the href for the target
     if rel_path:
         base_href = f"/dav/{rel_path}"
-        if target.is_dir() and not base_href.endswith("/"):
+        if target.is_dir and not base_href.endswith("/"):
             base_href += "/"
     else:
         base_href = "/dav"
 
-    # Build response
-    if depth_header == "0":
-        # Return only the target itself
-        xml = build_propfind_response(
-            items=[],
-            base_href=base_href,
-            include_self=True,
-            self_item=target_row,
-        )
-    else:  # depth_header == "1"
-        # Return target + direct children
-        if target.is_dir():
-            rel_for_db = str(target.relative_to(get_storage())) if target != get_storage() else ""
-            children = await db.list_directory(rel_for_db)
-        else:
-            children = []
+    # Depth 1 adds the direct children of a folder (get_entry already checked it exists)
+    children = []
+    if depth_header == "1" and target.is_dir:
+        children = list(await listing.list_folder(target.path, must_exist=False))
 
-        xml = build_propfind_response(
-            items=children,
-            base_href=base_href,
-            include_self=True,
-            self_item=target_row,
-        )
+    xml = build_propfind_response(
+        items=children,
+        base_href=base_href,
+        include_self=True,
+        self_item=target,
+    )
 
     return Response(
         content=xml,
@@ -135,6 +96,7 @@ async def _build_propfind_response(
 async def propfind_root(
     request: Request,
     _auth: str = Depends(verify_basic_auth),
+    listing: ListingService = Depends(get_listing),
 ):
     """PROPFIND /dav/ (root directory)."""
     depth_header = request.headers.get("Depth", "0").strip()
@@ -143,7 +105,7 @@ async def propfind_root(
     if depth_header == "infinity":
         raise HTTPException(status_code=403, detail="Depth: infinity not allowed")
 
-    return await _build_propfind_response("", depth_header)
+    return await _build_propfind_response("", depth_header, listing)
 
 
 @router.api_route("/{path:path}", methods=["PROPFIND"])
@@ -151,6 +113,7 @@ async def propfind_route(
     path: str,
     request: Request,
     _auth: str = Depends(verify_basic_auth),
+    listing: ListingService = Depends(get_listing),
 ):
     """PROPFIND /dav/{path} endpoint."""
     depth_header = request.headers.get("Depth", "0").strip()
@@ -159,7 +122,7 @@ async def propfind_route(
     if depth_header == "infinity":
         raise HTTPException(status_code=403, detail="Depth: infinity not allowed")
 
-    return await _build_propfind_response(path, depth_header)
+    return await _build_propfind_response(path, depth_header, listing)
 
 
 @router.get("/")

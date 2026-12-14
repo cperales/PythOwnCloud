@@ -13,7 +13,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
 import pythowncloud.db as db
+from pythowncloud.cache import clear_listing_cache
 from pythowncloud.config import settings
+from pythowncloud.infrastructure.container import default_container
 from pythowncloud.routers import login, files, dirs, browse, search, webdav, s3
 from pythowncloud.s3_xml import build_error
 from pythowncloud.uploads import periodic_upload_cleanup
@@ -64,10 +66,19 @@ async def lifespan(app: FastAPI):
     # Startup
     await db.create_pool()
     await db.init_schema()
+    # Listings cached against another database (an earlier app in the same process) are stale
+    clear_listing_cache()
 
     if await db.is_empty():
         logger.info("Fresh database detected — triggering initial scan")
-        asyncio.create_task(run_scan())
+        async def initial_scan():
+            try:
+                await run_scan()
+            finally:
+                # Listings cached while the scan filled the index are incomplete
+                clear_listing_cache()
+
+        asyncio.create_task(initial_scan())
 
     # Ensure upload staging and thumbnail directories exist
     # (both may live on separate, faster storage via POC_TUS_UPLOAD_DIR / POC_THUMBNAILS_DIR)
@@ -90,6 +101,8 @@ app = FastAPI(
     description="Lightweight self-hosted cloud storage API",
     lifespan=lifespan,
 )
+
+app.state.container = default_container
 
 app.add_middleware(S3RequestLoggingMiddleware)
 

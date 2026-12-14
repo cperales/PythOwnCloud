@@ -28,6 +28,8 @@ from starlette.requests import ClientDisconnect
 
 from pythowncloud.auth import verify_basic_auth
 from pythowncloud.cache import invalidate_listing_cache
+from pythowncloud.domain.exceptions import InvalidPath
+from pythowncloud.infrastructure.handlers.dependencies import get_listing
 from pythowncloud.config import settings
 from pythowncloud.helpers import declared_content_length, get_storage, remove_directory, safe_path
 from pythowncloud.responses import DisconnectAwareFileResponse
@@ -297,6 +299,7 @@ async def put_object(key: str, request: Request, _auth: str = Depends(verify_s3_
                     is_dir=True,
                     modified_at=datetime.now(tz=timezone.utc),
                 )
+            invalidate_listing_cache(str(target.relative_to(get_storage())))
             return Response(status_code=200, headers={"ETag": '""'})
 
         # Regular file upload
@@ -1094,13 +1097,11 @@ async def _list_objects_v2(request: Request) -> Response:
             except Exception:
                 after_key = ""
 
-        # Get listing from DB
+        listing = get_listing(request)
         if not delimiter:
             # Flat listing (no delimiter): recursively list all files under prefix
-            objects = await db.list_all_under(
+            objects = await listing.list_files_under(
                 prefix_for_db, after_key=after_key, limit=max_keys + 1
-            ) if prefix_for_db else await db.list_all_under(
-                "", after_key=after_key, limit=max_keys + 1
             )
 
             # Check truncation: we fetched max_keys + 1 to detect if more results exist
@@ -1109,20 +1110,17 @@ async def _list_objects_v2(request: Request) -> Response:
                 objects = objects[:max_keys]
 
             # Compute next continuation token: base64-encode the last object's path
-            next_key = objects[-1]["path"] if is_truncated and objects else None
+            next_key = objects[-1].path if is_truncated and objects else None
             next_token = _continuation_token(next_key) if next_key else None
 
             key_count = len(objects)
             common_prefixes = []
         else:
-            # Delimited listing: only direct children
-            items = await db.list_directory(prefix_for_db)
-
-            # Split into objects (files) and common_prefixes (directories). Folders created
-            # through S3 have no is_dir row, so prefixes also come from the file paths.
-            objects_by_key = {item["path"]: item for item in items if not item["is_dir"]}
-            all_prefixes = set(await db.list_child_prefixes(prefix_for_db))
-            all_prefixes.update(item["path"].rstrip("/") + "/" for item in items if item["is_dir"])
+            # Delimited listing: only direct children. Files are objects and folders
+            # (including those only implied by deeper keys) are common prefixes.
+            children = await listing.list_folder(prefix_for_db, must_exist=False)
+            objects_by_key = {f.path: f for f in children.files}
+            all_prefixes = {f"{folder.path}/" for folder in children.folders}
 
             # Objects and prefixes share one sorted keyspace, and each counts towards max_keys
             keys = sorted(key for key in (*objects_by_key, *all_prefixes) if key > after_key)
@@ -1152,6 +1150,12 @@ async def _list_objects_v2(request: Request) -> Response:
             ),
             media_type="application/xml",
             status_code=200,
+        )
+    except InvalidPath:
+        return Response(
+            content=build_error("InvalidArgument", "Invalid prefix", raw_prefix),
+            media_type="application/xml",
+            status_code=400,
         )
     except Exception as e:
         logger.error("ListObjectsV2 error: %s", e, exc_info=True)

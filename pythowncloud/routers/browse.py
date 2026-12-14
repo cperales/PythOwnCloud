@@ -8,9 +8,10 @@ from fastapi.templating import Jinja2Templates
 
 from pythowncloud.auth import verify_session, verify_api_key_or_session
 from pythowncloud.helpers import get_storage, safe_path, _build_breadcrumbs, _parent_url
-from pythowncloud.cache import _listing_cache
 from pythowncloud.responses import DisconnectAwareFileResponse
-import pythowncloud.db as db
+from pythowncloud.application.services import ListingService
+from pythowncloud.domain.exceptions import InvalidPath, NotAFolder, NotFound
+from pythowncloud.infrastructure.handlers.dependencies import get_listing
 import pythowncloud.thumbnails as thumbnails
 
 logger = logging.getLogger(__name__)
@@ -66,37 +67,30 @@ async def browse(
     request: Request,
     browse_path: str = "",
     _session: str = Depends(verify_session),
+    listing: ListingService = Depends(get_listing),
 ):
-    if db.get_pool() is None:
+    if not listing.index.available:
         raise HTTPException(status_code=503, detail="Database not configured")
 
     browse_path = browse_path.strip("/")
-    target = safe_path(browse_path)
-
-    if not target.exists():
+    try:
+        entries = await listing.list_folder(browse_path)
+    except InvalidPath:
+        raise HTTPException(status_code=403, detail="Path traversal denied")
+    except NotFound:
         raise HTTPException(status_code=404, detail="Directory not found")
-    if not target.is_dir():
+    except NotAFolder:
         raise HTTPException(status_code=400, detail="Not a directory")
-
-    # Use cached listing if available
-    cache_key = browse_path or "/"
-    rows = _listing_cache.get(cache_key)
-    if rows is None:
-        rows = await db.list_directory(browse_path)
-        _listing_cache[cache_key] = rows
 
     # Exclude ignored folders such as ".thumb"
     IGNORED_FOLDERS = {".thumb"}
-    rows = [row for row in rows if not (row["is_dir"] and row["filename"] in IGNORED_FOLDERS)]
+    items = [e for e in entries if not (e.is_dir and e.name in IGNORED_FOLDERS)]
 
-    # Annotate rows with thumbnail availability
-    for row in rows:
-        if not row["is_dir"] and thumbnails.is_thumbable(row.get("extension")):
-            row["has_thumb"] = thumbnails.thumbnail_exists(row["path"])
-        else:
-            row["has_thumb"] = False
-
-    total_size = sum(r["size"] for r in rows if not r["is_dir"])
+    thumbs = {
+        f.path for f in entries.files
+        if thumbnails.is_thumbable(f.extension) and thumbnails.thumbnail_exists(f.path)
+    }
+    total_size = sum(f.size for f in entries.files)
 
     return templates.TemplateResponse(
         "browse.html",
@@ -106,7 +100,8 @@ async def browse(
             "current_path": browse_path,
             "breadcrumbs": _build_breadcrumbs(browse_path),
             "parent_url": _parent_url(browse_path),
-            "items": rows,
+            "items": items,
+            "thumbs": thumbs,
             "total_size": total_size,
         },
     )

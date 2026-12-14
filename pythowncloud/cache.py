@@ -1,12 +1,15 @@
-"""Directory listing TTLCache — shared across routers."""
-from cachetools import TTLCache
-from pathlib import Path
+"""Listing cache access for the routers' mutation paths.
 
-_listing_cache: TTLCache[str, list[dict]] = TTLCache(maxsize=256, ttl=30)
+The cache itself is the server container's ListingCache. These helpers stay
+until uploads, deletes and moves become services that invalidate it themselves.
+"""
+from pythowncloud.infrastructure.container import default_container
 
 
 def invalidate_listing_cache(rel_path: str) -> None:
-    """Invalidate the listing cache entry for the parent directory of rel_path."""
-    parent = str(Path(rel_path).parent)
-    cache_key = parent if parent != "." else ""
-    _listing_cache.pop(cache_key, None)
+    """Forget the cached listings a change at rel_path affects (its ancestors and everything under it)."""
+    default_container.listing_cache.invalidate(rel_path)
+
+
+def clear_listing_cache() -> None:
+    default_container.listing_cache.clear()
