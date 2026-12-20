@@ -6,11 +6,8 @@ Supports WebP output with configurable dimensions and quality.
 import asyncio
 import contextlib
 import logging
-import math
 import re
 import shutil
-import time
-from collections import deque
 from pathlib import Path
 
 from cachetools import TTLCache
@@ -37,13 +34,6 @@ _slots = None
 _thumb_exists_cache: TTLCache[str, bool] = TTLCache(
     maxsize=4096, ttl=settings.thumb_cache_ttl
 )
-
-# ─── Burst detection state ──────────────────────────────────────────────────
-
-_upload_timestamps: deque[float] = deque()
-_burst_active: bool = False
-_last_upload_time: float = 0.0
-
 
 def use_slots(slots) -> None:
     """Cap ffmpeg with these slots (coordination.LocalSlots or FileSlots)."""
@@ -76,7 +66,7 @@ def is_thumbable(extension: str | None) -> bool:
 # ─── ffmpeg execution ──────────────────────────────────────────────────────
 
 async def _ffmpeg(args: list[str]) -> tuple[int | None, str]:
-    """Run ffmpeg with semaphore-limited concurrency.
+    """Run ffmpeg with semaphore-limited concurrency, at nice settings.thumb_nice.
 
     Returns ffmpeg's exit code (None if it timed out) and its stderr. The
     caller logs failures: it knows which file it was working on. ffmpeg gets
@@ -84,10 +74,14 @@ async def _ffmpeg(args: list[str]) -> tuple[int | None, str]:
     longer (a broken or unusual file) is killed and reaped, so it can't hold
     a semaphore slot for good. The same happens if the caller is cancelled
     (shutdown, a cancelled scan), so no ffmpeg outlives the call.
+
+    The nice value lets uploads and requests have the CPU first: ffmpeg only
+    gets what they leave. With niceness, Linux also lowers ffmpeg's disk
+    priority under the BFQ scheduler (mq-deadline and none ignore it).
     """
     async with _get_slots().slot():
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
+            *_niced("ffmpeg"),
             *args,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -114,6 +108,13 @@ async def _ffmpeg(args: list[str]) -> tuple[int | None, str]:
         if proc.returncode != 0:
             logger.debug("ffmpeg full stderr for %s:\n%s", _input_of(args), stderr_text)
         return proc.returncode, stderr_text
+
+
+def _niced(program: str) -> list[str]:
+    """program behind "nice -n N" (settings.thumb_nice), or alone when N is 0."""
+    if settings.thumb_nice:
+        return ["nice", "-n", str(settings.thumb_nice), program]
+    return [program]
 
 
 def _input_of(args: list[str]) -> str:
@@ -237,57 +238,6 @@ async def generate_thumbnail(
             "Thumbnail failed for %s (ffmpeg rc=%d): %s", source, rc, _last_line(stderr)
         )
     return ThumbnailResult.FAILED
-
-
-# ─── Burst detection ───────────────────────────────────────────────────────
-
-def record_upload() -> None:
-    """Record that an upload just happened. Call from PUT handlers."""
-    global _burst_active, _last_upload_time
-    now = time.monotonic()
-    _last_upload_time = now
-    _upload_timestamps.append(now)
-
-    # Trim timestamps outside the window
-    cutoff = now - settings.thumb_burst_window_seconds
-    while _upload_timestamps and _upload_timestamps[0] < cutoff:
-        _upload_timestamps.popleft()
-
-    # Check threshold
-    # Uploads spread over the workers, and each counts only its own share
-    threshold = math.ceil(settings.thumb_burst_threshold / settings.workers)
-    if len(_upload_timestamps) >= threshold:
-        if not _burst_active:
-            logger.info(
-                "Bulk upload detected (%d uploads in %ds) — deferring thumbnail generation",
-                len(_upload_timestamps),
-                settings.thumb_burst_window_seconds,
-            )
-        _burst_active = True
-
-
-def should_defer_thumbnail() -> bool:
-    """Return True if thumbnail generation should be skipped for this upload."""
-    global _burst_active
-    if not _burst_active:
-        return False
-
-    # Check if cooldown has elapsed since last upload
-    now = time.monotonic()
-    if now - _last_upload_time > settings.thumb_burst_cooldown_seconds:
-        logger.info(
-            "Bulk upload burst ended (%.0fs idle) — resuming inline thumbnails",
-            now - _last_upload_time,
-        )
-        _burst_active = False
-        return False
-
-    return True
-
-
-def is_burst_active() -> bool:
-    """Check if a burst is currently active (for monitoring)."""
-    return _burst_active
 
 
 # ─── High-level API ───────────────────────────────────────────────────────
