@@ -45,6 +45,8 @@ class Container:
     startup_hook: Callable[["Container"], Awaitable[None]] | None = None
     shutdown_hook: Callable[["Container"], Awaitable[None]] | None = None
     cleanup_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    # The server's background upload thumbnails (events.thumbnails.ThumbnailQueue)
+    thumbnail_queue: object | None = field(default=None, init=False, repr=False)
 
     async def startup(self) -> None:
         """Open the adapters' resources. The in-memory container has none."""
@@ -131,7 +133,7 @@ async def _stop_server(container: Container) -> None:
 def build_default_container() -> Container:
     """The Raspberry Pi server: SQLite index, local disk at POC_STORAGE_PATH, 30 s listing cache."""
     from pythowncloud.config import settings
-    from pythowncloud.infrastructure.events.thumbnails import thumbnail_subscriber
+    from pythowncloud.infrastructure.events.thumbnails import ThumbnailQueue, thumbnail_subscriber
     from pythowncloud.infrastructure.repositories.local_disk import LocalDiskBlobStore
     from pythowncloud.infrastructure.repositories.local_multipart import LocalMultipartStore
     from pythowncloud.infrastructure.repositories.local_staging import LocalStaging
@@ -152,20 +154,33 @@ def build_default_container() -> Container:
         coordination = Coordination.local(*slots)
         listing_cache = TTLListingCache(maxsize=256, ttl=30)
 
-    return Container.build(
+    # Upload thumbnails are made in the background, once uploads go quiet
+    thumbnail_queue = ThumbnailQueue(coordination.upload_clock)
+
+    async def start(container: Container) -> None:
+        await _start_server(container)
+        thumbnail_queue.start(settings.thumb_max_concurrent)
+
+    async def stop(container: Container) -> None:
+        await thumbnail_queue.stop()
+        await _stop_server(container)
+
+    container = Container.build(
         index=SqliteFileIndex(),
         blobs=LocalDiskBlobStore(lambda: Path(settings.storage_path)),
         listing_cache=listing_cache,
-        staging=LocalStaging(),
+        staging=LocalStaging(on_write=coordination.upload_clock.mark),
         multipart_store=LocalMultipartStore(lock=coordination.multipart_lock),
         coordination=coordination,
         thumbnails=LocalThumbnails(),
         sessions=SqliteSessionStore(),
-        subscribers=(thumbnail_subscriber,),
-        startup_hook=_start_server,
-        shutdown_hook=_stop_server,
+        subscribers=(thumbnail_subscriber(thumbnail_queue),),
+        startup_hook=start,
+        shutdown_hook=stop,
         upload_buffer_bytes=settings.upload_buffer_bytes,
     )
+    container.thumbnail_queue = thumbnail_queue
+    return container
 
 
 def build_memory_container() -> Container:

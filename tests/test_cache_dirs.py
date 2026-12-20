@@ -143,10 +143,8 @@ def relocated(tmp_path, monkeypatch):
     monkeypatch.setattr(config.settings, "tus_upload_dir", str(cache / "uploads"))
     monkeypatch.setattr(config.settings, "api_key", API_KEY)
 
-    # Other test files may have left burst deferral active; thumbnails must
-    # not be deferred in these tests.
-    thumbnails._burst_active = False
-    thumbnails._upload_timestamps.clear()
+    # Background thumbnails start as soon as the upload is stored
+    monkeypatch.setattr(config.settings, "thumb_idle_seconds", 0)
 
     return storage, cache
 
@@ -232,6 +230,7 @@ class TestRelocatedThumbnails:
             headers={"X-API-Key": API_KEY},
         )
         assert r.status_code == 200
+        client.portal.call(client.app.state.container.thumbnail_queue.wait_empty)
 
         thumb = cache / "thumbnails" / "relocated-photo.png.webp"
         assert thumb.exists(), "thumbnail should land in the relocated dir"

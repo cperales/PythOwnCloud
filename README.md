@@ -263,10 +263,9 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `POC_THUMBNAILS_DIR` | Directory for generated thumbnails (relocatable to faster storage) | `.thumbnails/` inside storage |
 | `POC_TUS_UPLOAD_DIR` | Directory for incomplete-upload staging (relocatable to faster storage) | `.uploads/` inside storage |
 | `POC_SESSION_TTL_DAYS` | Web UI session cookie lifetime | `7` |
-| `POC_THUMB_BURST_WINDOW_SECONDS` | Window for burst upload detection | `30` |
-| `POC_THUMB_BURST_THRESHOLD` | Uploads in window to trigger deferral | `5` |
-| `POC_THUMB_BURST_COOLDOWN_SECONDS` | Idle time before resuming thumbnail generation | `60` |
-| `POC_THUMB_AUTO_SCAN_AFTER_BURST` | Trigger scan after bulk upload completes | `true` |
+| `POC_THUMB_IDLE_SECONDS` | Background thumbnails of uploads start once no upload has arrived for this long | `10` |
+| `POC_THUMB_QUEUE_MAX` | Uploads kept waiting for a background thumbnail; beyond it the oldest are left to the scan | `10000` |
+| `POC_THUMB_NICE` | `nice` value of thumbnail ffmpeg processes, so uploads get the CPU first (`0`: normal priority) | `19` |
 | `POC_THUMB_MAX_CONCURRENT` | Max ffmpeg thumbnail jobs at once (also the scan's thumbnail workers) | `2` |
 | `POC_THUMB_FFMPEG_TIMEOUT_SECONDS` | Kill a thumbnail ffmpeg that runs longer than this, so a broken file can't block thumbnail generation | `60` |
 | `POC_SCAN_HASH_WORKERS` | Files the scan stats and hashes at once; keep `1` on spinning or USB 2.0 disks | `1` |
@@ -353,9 +352,9 @@ The server is split into hexagonal layers:
 
 ## Bulk Upload Behavior
 
-When many files are uploaded at once (e.g., rclone sync, WebDAV copy), thumbnail generation is automatically deferred to avoid ffmpeg resource contention. Once uploads settle, thumbnails are generated in the background.
+An upload answers as soon as the file is stored and indexed: its thumbnail is queued and made in the background, once no upload has arrived for `POC_THUMB_IDLE_SECONDS` (a long upload in progress counts as activity). So a bulk upload (rclone sync, WebDAV copy, a phone backup) keeps the CPU and the disk to itself. ffmpeg runs at `nice` `POC_THUMB_NICE` (19 by default), so thumbnails, whether queued, made by a scan or asked for by the browser, only get the CPU that requests leave.
 
-Tunable via `POC_THUMB_BURST_*` environment variables.
+The queue lives in memory: thumbnails a restart loses are made by the next scan or when first viewed.
 
 ## Roadmap
 
@@ -363,5 +362,5 @@ Tunable via `POC_THUMB_BURST_*` environment variables.
 - **Phase 2** ✅ SQLite metadata tracking, web file browser with login
 - **Phase 3** ✅ Thumbnail generation (ffmpeg), LRU cache for listings
 - **Phase 4** ✅ UI polish: image lightbox, media playback, drag-upload, file move
-- **Phase 5** ✅ WebDAV server, S3-compatible API with multipart uploads, deferred thumbnail generation during bulk uploads
+- **Phase 5** ✅ WebDAV server, S3-compatible API with multipart uploads, background thumbnail generation after uploads
 - **Phase 6** — Mobile photo auto-upload client, desktop sync agent

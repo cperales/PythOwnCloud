@@ -57,11 +57,10 @@ class Settings(BaseSettings):
     thumb_ffmpeg_timeout_seconds: float = 60           # kill an ffmpeg that runs longer
     scan_hash_workers: int = 1                         # files the scanner stats/hashes at once (keep 1 on spinning disks)
 
-    # Phase 3.2: Deferred thumbnails during bulk uploads
-    thumb_burst_window_seconds: int = 30       # sliding window size
-    thumb_burst_threshold: int = 5             # uploads within window to trigger deferral
-    thumb_burst_cooldown_seconds: int = 60     # how long after last upload to consider burst over
-    thumb_auto_scan_after_burst: bool = True   # trigger a scan when burst subsides (unused, skipped)
+    # Thumbnails of uploads are made in the background, after the response
+    thumb_idle_seconds: float = Field(default=10, ge=0)  # wait this long after the last upload
+    thumb_queue_max: int = Field(default=10_000, ge=1)   # pending uploads kept; the scan does the rest
+    thumb_nice: int = Field(default=19, ge=0, le=19)     # ffmpeg's nice value (0: normal priority)
 
     # Phase 5: TUS resumable uploads
     tus_max_age_hours: int = 24                        # cleanup abandoned uploads after N hours

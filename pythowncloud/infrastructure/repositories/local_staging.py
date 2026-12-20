@@ -19,7 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from pythowncloud.config import settings
 
@@ -43,8 +43,11 @@ def new_temp_path() -> Path:
 class LocalStagedFile:
     """A temp file in the staging dir, hashed as it is written."""
 
-    def __init__(self, path: Path, *, sha256: bool = True) -> None:
+    def __init__(
+        self, path: Path, *, sha256: bool = True, on_write: Callable[[], None] | None = None
+    ) -> None:
         self.path = path
+        self._on_write = on_write
         self.size = 0
         self._md5 = hashlib.md5()
         # Optional: SHA256 is costly on the Pi 3 CPU and parts often don't need it
@@ -67,6 +70,8 @@ class LocalStagedFile:
         self.size += len(chunk)
 
     async def write(self, chunk: bytes) -> None:
+        if self._on_write is not None:
+            self._on_write()
         # Disk write and hashing off the event loop (slow USB 2.0 / SD storage, Pi CPU)
         await asyncio.to_thread(self.write_sync, chunk)
 
@@ -76,11 +81,21 @@ class LocalStagedFile:
 
 
 class LocalStaging:
-    """The Staging port on the upload staging dir."""
+    """The Staging port on the upload staging dir.
+
+    on_write, if given, is called when a staged file opens and before each
+    write: the server marks its upload clock with it, so background thumbnails
+    wait while any upload is still arriving.
+    """
+
+    def __init__(self, on_write: Callable[[], None] | None = None) -> None:
+        self._on_write = on_write
 
     @asynccontextmanager
     async def open(self, *, sha256: bool = True) -> AsyncIterator[LocalStagedFile]:
-        staged = LocalStagedFile(new_temp_path(), sha256=sha256)
+        if self._on_write is not None:
+            self._on_write()
+        staged = LocalStagedFile(new_temp_path(), sha256=sha256, on_write=self._on_write)
         try:
             yield staged
         finally:

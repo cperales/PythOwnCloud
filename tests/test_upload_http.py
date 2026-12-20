@@ -67,8 +67,7 @@ def client(storage, tmp_path_factory):
         mp.setattr(settings, "login_password_hash", hash_password(PASSWORD))
         mp.setattr(settings, "s3_access_key", S3_ACCESS_KEY)
         mp.setattr(settings, "s3_secret_key", S3_SECRET_KEY)
-        mp.setattr(settings, "thumb_burst_threshold", 10_000)
-        mp.setattr(thumbnails, "_burst_active", False)
+        mp.setattr(settings, "thumb_idle_seconds", 0)
         mp.setattr(thumbnails, "generate_thumbnail", fake_thumbnail)
         mp.setattr(fast_api, "run_scan", no_scan)
         with TestClient(main.app) as test_client:
@@ -117,6 +116,7 @@ def test_upload_is_listed_hashed_and_thumbnailed(client, protocol):
     md5 = hashlib.md5(body).hexdigest()
     assert row["md5"] == (f"{md5}-1" if protocol == "multipart" else md5)
     assert row["size"] == len(body)
+    client.portal.call(client.app.state.container.thumbnail_queue.wait_empty)
     assert thumbnails.thumb_path_for(f"{folder}/p.jpg").exists()
     items = client.get(f"/files/{folder}/", headers=REST).json()["items"]
     assert [i["name"] for i in items] == ["p.jpg"]

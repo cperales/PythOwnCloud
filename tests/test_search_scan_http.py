@@ -51,8 +51,7 @@ def client(storage, monkeypatch):
         return ThumbnailResult.MADE
 
     monkeypatch.setattr(settings, "api_key", API_KEY)
-    monkeypatch.setattr(settings, "thumb_burst_threshold", 10_000)
-    monkeypatch.setattr(thumbnails, "_burst_active", False)
+    monkeypatch.setattr(settings, "thumb_idle_seconds", 0)
     monkeypatch.setattr(thumbnails, "generate_thumbnail", fake_thumbnail)
     monkeypatch.setattr(fast_api, "run_scan", no_startup_scan)
     with TestClient(main.app) as test_client:
@@ -111,6 +110,7 @@ def test_upload_during_a_scan_stays_indexed(client, storage, monkeypatch):
 
     assert uploaded[0].status_code == 200
     assert _paths(client) == ["new.jpg", "old.txt"]
+    client.portal.call(client.app.state.container.thumbnail_queue.wait_empty)
     assert thumbnails.thumb_path_for("new.jpg").exists()
     assert result["orphan_thumbnails_removed"] == 0
 

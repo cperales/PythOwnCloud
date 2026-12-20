@@ -1,4 +1,5 @@
-"""State the workers share: upload and ffmpeg slots, the scan, cleanup, multipart metadata.
+"""State the workers share: upload and ffmpeg slots, the scan, cleanup, multipart
+metadata, and when the last upload arrived.
 
 With one worker (``POC_WORKERS=1``, the default) everything stays in the
 process, as before. With several, the server uses lock files in
@@ -12,9 +13,10 @@ import asyncio
 import fcntl
 import json
 import os
+import struct
 import time
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Iterator, Protocol
 
@@ -192,6 +194,52 @@ class FileMutex:
         self._local.release()
 
 
+# ─── Upload clock: when the last upload arrived ──────────────────────────────
+
+class LocalUploadClock:
+    """The last upload of this process."""
+
+    def __init__(self) -> None:
+        self._last: float | None = None
+
+    def mark(self) -> None:
+        self._last = time.monotonic()
+
+    def idle_for(self) -> float:
+        """Seconds since the last upload (infinity if none yet)."""
+        if self._last is None:
+            return float("inf")
+        return time.monotonic() - self._last
+
+
+class FileUploadClock:
+    """The last upload of any process: its wall-clock time in a file (8 bytes).
+
+    Wall-clock rather than monotonic, since the processes compare it; a clock
+    step only makes one wait shorter or longer.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._fd: int | None = None
+
+    def _file(self) -> int:
+        if self._fd is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+        return self._fd
+
+    def mark(self) -> None:
+        os.pwrite(self._file(), struct.pack("<d", time.time()), 0)
+
+    def idle_for(self) -> float:
+        """Seconds since the last upload in any process (infinity if none yet)."""
+        raw = os.pread(self._file(), 8, 0)
+        if len(raw) < 8:
+            return float("inf")
+        return max(0.0, time.time() - struct.unpack("<d", raw)[0])
+
+
 @dataclass
 class Coordination:
     upload_slots: Slots
@@ -200,6 +248,7 @@ class Coordination:
     exclusive: object  # name -> context manager yielding whether this process got the job
     multipart_lock: FileMutex | None = None  # None: the store's own per-upload locks
     lock_dir: Path | None = None
+    upload_clock: LocalUploadClock | FileUploadClock = field(default_factory=LocalUploadClock)
 
     @classmethod
     def local(cls, upload_slots: int, ffmpeg_slots: int) -> "Coordination":
@@ -228,4 +277,5 @@ class Coordination:
             exclusive=exclusive,
             multipart_lock=FileMutex(lock_dir / "multipart.lock"),
             lock_dir=lock_dir,
+            upload_clock=FileUploadClock(lock_dir / "last-upload"),
         )
